@@ -299,33 +299,12 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
     }
     if (state) {
       try {
-        const trailResult = await streamTurnTrailIfChanged(state, {
+        await streamTurnTrailIfChanged(state, {
           connectionsDir,
           home,
           now,
           ...(call ? { call } : {}),
         })
-        // Surface structured trail delivery refusals (attempt_id, outcome, reason,
-        // terminal, retryable, awaiting_input, delivery) to diagnostics instead of
-        // silently discarding streamTurnTrailIfChanged's result (requirement 4e32d1a5).
-        if (trailResult && trailResult.reason === 'server_refused') {
-          try {
-            process.stderr.write(
-              `devspec-post-tool: trail delivery refused ${JSON.stringify({
-                connection_id: connectionId,
-                ...(trailResult.attempt_id ? { attempt_id: trailResult.attempt_id } : {}),
-                ...(trailResult.outcome ? { outcome: trailResult.outcome } : {}),
-                ...(trailResult.refusal_reason ? { reason: trailResult.refusal_reason } : {}),
-                ...(trailResult.terminal !== undefined ? { terminal: trailResult.terminal } : {}),
-                ...(trailResult.retryable !== undefined ? { retryable: trailResult.retryable } : {}),
-                ...(trailResult.awaiting_input !== undefined ? { awaiting_input: trailResult.awaiting_input } : {}),
-                ...(trailResult.delivery ? { delivery: trailResult.delivery } : {}),
-              })}\n`,
-            )
-          } catch {
-            /* ignore stderr failure */
-          }
-        }
       } catch {
         /* non-fatal */
       }

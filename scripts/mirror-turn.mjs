@@ -2787,38 +2787,17 @@ function unquoteTranscriptString(val) {
   return trimmed
 }
 
-/**
- * Collapsed summary ceiling for subagent TrailEvent rows (requirement 3c5147a7).
- * Logical justification: matches DevSpecV2's `clampText(..., 400)` schema bound
- * on `subagent.summary` and `subagent.children[].summary` in
- * `packages/core/src/messages/trail-events.ts`. When a subagent prompt is longer
- * or multi-paragraph, `summary` is visibly marked with `…` AND the full redacted
- * prompt is written into `work_trail` markdown (stored by DevSpecV2 up to 100 KB
- * and readable in Technical details) so nothing is silently lost.
- */
-export const SUBAGENT_PROMPT_PREVIEW_MAX_CHARS = 400
-
-export function summarizeThinkingText(text, maxLen = SUBAGENT_PROMPT_PREVIEW_MAX_CHARS) {
+export function summarizeThinkingText(text, maxLen = 140) {
   if (typeof text !== 'string') return ''
-  const paragraphs = text
+  const firstParagraph = text
     .trim()
-    .split(/\r?\n\r?\n/)
-    .map((p) => p.replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
-  if (paragraphs.length === 0) return ''
-  const firstParagraph = paragraphs[0]
-  const omittedLaterParagraphs = paragraphs.length > 1
-  if (firstParagraph.length > maxLen) {
-    return `${firstParagraph.slice(0, maxLen - 1).trimEnd()}…`
-  }
-  if (omittedLaterParagraphs) {
-    const trimmed =
-      firstParagraph.length >= maxLen
-        ? firstParagraph.slice(0, maxLen - 1).trimEnd()
-        : firstParagraph
-    return trimmed.endsWith('…') ? trimmed : `${trimmed}…`
-  }
-  return firstParagraph
+    .split(/\r?\n\r?\n/)[0]
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!firstParagraph) return ''
+  return firstParagraph.length > maxLen
+    ? `${firstParagraph.slice(0, maxLen - 1).trimEnd()}…`
+    : firstParagraph
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -3352,37 +3331,19 @@ export function extractAntigravityTrailFromTranscript(
         if (effectiveSubagents) {
           const rawAction = unquoteTranscriptString(args?.toolAction)
           const rawSummary = unquoteTranscriptString(args?.toolSummary)
-          const rawPrompt = unquoteTranscriptString(args?.Prompt ?? effectiveSubagents[0]?.Prompt)
-          const fullPrompt =
-            typeof rawPrompt === 'string' && rawPrompt.trim()
-              ? clampTrailField(redactSecretsFromText(rawPrompt.trim()))
-              : ''
-          const promptSummary = fullPrompt
-            ? summarizeThinkingText(fullPrompt, SUBAGENT_PROMPT_PREVIEW_MAX_CHARS)
-            : ''
           const summary =
             (typeof rawAction === 'string' && rawAction.trim()) ||
             (typeof rawSummary === 'string' && rawSummary.trim()) ||
-            promptSummary ||
             'Delegated subagent work'
           const children = effectiveSubagents.map((sub, idx) => {
             const role = unquoteTranscriptString(sub?.Role || sub?.TypeName) || 'subagent'
             const model = unquoteTranscriptString(sub?.Model) || undefined
-            const subPromptRaw = unquoteTranscriptString(sub?.Prompt)
-            const subFullPrompt =
-              typeof subPromptRaw === 'string' && subPromptRaw.trim()
-                ? clampTrailField(redactSecretsFromText(subPromptRaw.trim()))
-                : ''
-            const subSummary =
-              (subFullPrompt
-                ? summarizeThinkingText(subFullPrompt, SUBAGENT_PROMPT_PREVIEW_MAX_CHARS)
-                : '') || summary
             return {
               key: `${role}:${idx}`,
               agent: role,
               status: 'running',
               ...(model && model !== 'inherit' ? { model } : {}),
-              summary: subSummary,
+              summary,
             }
           })
           const firstRole = children[0]?.agent || 'subagent'
@@ -3401,9 +3362,6 @@ export function extractAntigravityTrailFromTranscript(
           })
           const rolesLabel = children.map((c) => c.agent).join(', ')
           bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
-          if (fullPrompt && fullPrompt !== summary) {
-            bullets.push(`  Prompt: ${fullPrompt}`)
-          }
           continue
         }
       }
@@ -3551,47 +3509,32 @@ export async function streamTurnTrailIfChanged(
   if (!marker || marker.held) {
     return { streamed: false, reason: 'no_active_turn' }
   }
-  const noticeTurnIds = currentTurnNoticeIds(connectionId, {
-    dir: connectionsDir,
-    connectionState: state,
-    marker,
-  })
-  const checkJobOnlyTurn = isCurrentTurnCheckJobOnly(connectionId, {
-    dir: connectionsDir,
-    connectionState: state,
-    marker,
-  })
-  // During a mid-wait pause while a parent room command is parked in `heldParent`,
-  // the parent room command still owns the server's active source-bound attempt.
-  // Keep pause steps out of the parent command's chat trail (decision 02f4ce2b).
-  if (marker.heldParent && !marker.otherWake) {
-    if (noticeTurnIds) return { streamed: false, reason: 'notice_turn' }
-    if (checkJobOnlyTurn) return { streamed: false, reason: 'check_job_turn' }
+  if (!state.session_id && !marker.remoteTurn) {
+    return { streamed: false, reason: 'not_attached' }
+  }
+  // A turn woken only by DevSpec notices, check jobs, or automations streams no
+  // phase:'trail' posts (Technical details is retired for connected agents, decision 0c496777).
+  if (currentTurnNoticeIds(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
+    return { streamed: false, reason: 'notice_turn' }
+  }
+  if (isCurrentTurnCheckJobOnly(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
+    return { streamed: false, reason: 'check_job_turn' }
   }
   const turnSubject = workSubjectFromMarker(marker, { localTurn: state.local_turn })
-  const isAutomationTurn = turnSubject?.kind === 'automation_run'
-  const isNonCommandWakeTrail = Boolean(
-    noticeTurnIds ||
-      checkJobOnlyTurn ||
-      isAutomationTurn ||
-      (isNonCommandWorkSubject(turnSubject) && turnSubject?.kind !== 'terminal'),
-  )
-  // DevSpecV2 accepts sessionless `phase: 'trail'` only for a running automation run;
-  // all other wakes (commands, notices, check jobs, terminal, continuations) require
-  // an attached `session_id` (where non-command wakes route via `nonCommandDiagnosticsOnly`).
-  if (!state.session_id) {
-    const sessionlessAutomationAllowed =
-      isAutomationTurn ||
-      (!turnSubject && marker.remoteTurn && !noticeTurnIds && !checkJobOnlyTurn)
-    if (!sessionlessAutomationAllowed) {
-      return { streamed: false, reason: 'not_attached' }
-    }
+  if (turnSubject?.kind === 'automation_run') {
+    return { streamed: false, reason: 'automation_turn' }
   }
   const isLocalMirroredTurn = Boolean(
     !marker.remoteTurn &&
-      !isNonCommandWakeTrail &&
       (marker.localPromptMirrored || marker.localTurn || state.local_turn),
   )
+  if (marker.backgroundContinuation && !isLocalMirroredTurn) {
+    const reqState = readRequestState(connectionId, { dir: connectionsDir })
+    const hasOpenCommand = [...reqState.open.values()].some((r) => r.kind === 'command')
+    if (!hasOpenCommand) {
+      return { streamed: false, reason: 'background_continuation_turn' }
+    }
+  }
   const tPath =
     normalizeTranscriptPath(state.transcript_path) ||
     inferAntigravityTranscriptPath(state.local_id)
@@ -3628,13 +3571,6 @@ export async function streamTurnTrailIfChanged(
     prev = null
   }
   if (prev && prev.startedAt === marker.startedAt) {
-    if (prev.terminalRefusal) {
-      return {
-        streamed: false,
-        reason: 'server_refused',
-        ...prev.terminalRefusal,
-      }
-    }
     if (prev.signature === trail.signature) {
       return { streamed: false, reason: 'unchanged' }
     }
@@ -3648,17 +3584,12 @@ export async function streamTurnTrailIfChanged(
   const { token, mcpUrl } = credential
 
   const telemetry = readConnectionTelemetry(connectionId, { home })
-  // For non-command wakes (server_notice, system_notice, check_job, automation_run),
-  // omit `command_turn_id` and `command_turn_unbound` so DevSpecV2 attaches the trail
-  // to the active source-less working attempt (`nonCommandDiagnosticsOnly = true`)
-  // without touching any queued room command or chat transcript.
   const postArgs = {
     connection_id: connectionId,
     ...(state.session_id ? { session_id: state.session_id } : {}),
     agent_name: AGENT_NAME,
     phase: 'trail',
     message: fitPostMessage(trailMessage),
-    work_trail: trailMessage,
     trail_events: trail.events,
     ...(isLocalMirroredTurn ? { command_turn_unbound: true, local_turn: true } : {}),
     ...(telemetry?.model?.id
@@ -3671,129 +3602,14 @@ export async function streamTurnTrailIfChanged(
       : {}),
   }
 
-  let res
-  const parseRefusalPayload = (raw) => {
-    if (!raw) return null
-    const fromText = (text) => {
-      if (typeof text !== 'string') return null
-      const trimmed = text.trim()
-      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-        try {
-          const parsed = JSON.parse(trimmed)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
-        } catch {
-          /* fall through */
-        }
-      }
-      return trimmed ? { message: trimmed } : null
-    }
-    if (raw instanceof Error) {
-      const structured =
-        (raw.details && typeof raw.details === 'object' ? raw.details : null) ||
-        (raw.payload && typeof raw.payload === 'object' ? raw.payload : null) ||
-        (raw.result && typeof raw.result === 'object' ? raw.result : null) ||
-        fromText(raw.message)
-      return structured || { message: String(raw.message || raw) }
-    }
-    if (typeof raw === 'object') {
-      const container = raw.result && typeof raw.result === 'object' ? raw.result : raw
-      if (Array.isArray(container.content)) {
-        for (const block of container.content) {
-          if (block && typeof block.text === 'string') {
-            const parsed = fromText(block.text)
-            if (parsed) return parsed
-          }
-        }
-      }
-      const { isError: _isErr, content: _content, ...rest } = container
-      if (Object.keys(rest).length > 0) return rest
-    }
-    return fromText(String(raw))
-  }
-  const refusalReturn = (raw) => {
-    const refusal = parseRefusalPayload(raw)
-    const delivery = refusal?.delivery && typeof refusal.delivery === 'object' ? refusal.delivery : null
-    const attemptId =
-      typeof refusal?.attempt_id === 'string'
-        ? refusal.attempt_id
-        : typeof delivery?.attempt_id === 'string'
-          ? delivery.attempt_id
-          : undefined
-    const refusalReason =
-      typeof refusal?.reason === 'string'
-        ? refusal.reason
-        : typeof delivery?.reason === 'string'
-          ? delivery.reason
-          : undefined
-    const outcome =
-      typeof refusal?.outcome === 'string'
-        ? refusal.outcome
-        : typeof delivery?.outcome === 'string'
-          ? delivery.outcome
-          : typeof delivery?.status === 'string'
-            ? delivery.status
-            : undefined
-    const terminal =
-      typeof refusal?.terminal === 'boolean'
-        ? refusal.terminal
-        : typeof delivery?.terminal === 'boolean'
-          ? delivery.terminal
-          : undefined
-    const retryable =
-      typeof refusal?.retryable === 'boolean'
-        ? refusal.retryable
-        : typeof delivery?.retryable === 'boolean'
-          ? delivery.retryable
-          : undefined
-    const awaitingInput =
-      typeof refusal?.awaiting_input === 'boolean'
-        ? refusal.awaiting_input
-        : typeof delivery?.awaiting_input === 'boolean'
-          ? delivery.awaiting_input
-          : undefined
-    const structured = {
-      ...(refusal ? { refusal } : {}),
-      ...(delivery ? { delivery } : {}),
-      ...(attemptId !== undefined ? { attempt_id: attemptId } : {}),
-      ...(refusalReason !== undefined ? { refusal_reason: refusalReason } : {}),
-      ...(outcome !== undefined ? { outcome } : {}),
-      ...(terminal !== undefined ? { terminal } : {}),
-      ...(retryable !== undefined ? { retryable } : {}),
-      ...(awaitingInput !== undefined ? { awaiting_input: awaitingInput } : {}),
-    }
-    if (terminal === true || retryable === false) {
-      try {
-        fs.mkdirSync(connectionsDir, { recursive: true })
-        fs.writeFileSync(
-          stateFile,
-          JSON.stringify({
-            ...(prev && prev.startedAt === marker.startedAt ? prev : { startedAt: marker.startedAt }),
-            terminalRefusal: structured,
-          }),
-          { mode: 0o600 },
-        )
-      } catch {
-        /* non-fatal */
-      }
-    }
-    return {
-      streamed: false,
-      reason: 'server_refused',
-      ...structured,
-    }
-  }
-  try {
-    res = await call({
-      mcpUrl,
-      token,
-      name: 'post_session_message',
-      arguments: postArgs,
-    })
-  } catch (err) {
-    return refusalReturn(err)
-  }
+  const res = await call({
+    mcpUrl,
+    token,
+    name: 'post_session_message',
+    arguments: postArgs,
+  })
   if (res?.isError === true || res?.result?.isError === true) {
-    return refusalReturn(res)
+    return { streamed: false, reason: 'server_refused' }
   }
 
   try {

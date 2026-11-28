@@ -280,8 +280,8 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.deepEqual(liveBeat1?.arguments.work_subject, { kind: 'server_notice', id: NOTICE_ID })
       assert.ok(typeof liveBeat1?.arguments.progress_marker === 'string' && liveBeat1.arguments.progress_marker.length > 0)
 
-      // 2. PostToolUse on read_file + single-subagent invoke_subagent streams live phase:'trail'
-      //    (omitting command_turn_id & command_turn_unbound) and tracks owned subagent!
+      // 2. PostToolUse on read_file + single-subagent invoke_subagent tracks owned subagent
+      //    while posting ZERO phase:'trail' Technical details on non-command notice turns.
       const subId = 'subagent-2145bd84-1'
       fs.appendFileSync(
         fx.transcriptPath,
@@ -322,16 +322,10 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         }),
         { env: {}, home: fx.home, call: mockCall },
       )
-      const trailCall = calls.find((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail')
-      assert.ok(trailCall, 'streams live phase:trail during server_notice turn')
-      assert.equal(trailCall.arguments.command_turn_id, undefined)
-      assert.equal(trailCall.arguments.command_turn_unbound, undefined)
-      assert.ok(String(trailCall.arguments.message).trim().length > 0)
-      assert.ok(trailCall.arguments.trail_events.some((e) => e.kind === 'tool' && e.name === 'read' && e.args === '/repo/src/policy.ts:1-80'))
-      assert.ok(
-        trailCall.arguments.trail_events.some(
-          (e) => e.kind === 'subagent' && e.role === 'PR Fixer' && e.children?.[0]?.agent === 'PR Fixer',
-        ),
+      assert.equal(
+        calls.filter((c) => c.name === 'post_session_message').length,
+        0,
+        'server_notice turn must not stream phase:trail posts (Technical details retired for connected agents)',
       )
 
       // 3. Stop holds turn open while owned subagent is running, preserving workSubject + advancing progress_marker
@@ -672,7 +666,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         agent: 'Codebase Auditor',
         status: 'running',
         model: 'flash',
-        summary: 'Verify all call sites of parseWorkSubjectArg.',
+        summary: 'Delegated subagent work',
       },
     ])
     assert.match(markdown, /`invoke_subagent` — `Codebase Auditor`/)
@@ -689,34 +683,11 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
     assert.deepEqual(bg, { id: 'conv-sub-99', kind: 'subagent', label: 'Codebase Auditor' })
   })
 
-  it('visibly marks multi-paragraph subagent prompt previews with ellipsis and preserves full prompt in work_trail markdown (requirement 3c5147a7)', () => {
-    const multiParaPrompt = 'First short paragraph.\n\nSecond paragraph with full details and requirements.'
-    const transcript = JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      created_at: '2026-11-28T18:00:01.000Z',
-      tool_calls: [
-        {
-          name: 'default_api:invoke_subagent',
-          args: { TypeName: 'self', Role: 'Verifier', Prompt: multiParaPrompt },
-        },
-      ],
-    })
-    const { events, markdown } = extractAntigravityTrailFromTranscript(transcript, {
-      sinceMs: Date.parse('2026-11-28T18:00:00.000Z'),
-    })
-    const subEvent = events.find((e) => e.kind === 'subagent')
-    assert.ok(subEvent)
-    assert.equal(subEvent.summary, 'First short paragraph.…')
-    assert.equal(subEvent.children[0].summary, 'First short paragraph.…')
-    assert.ok(markdown.includes(multiParaPrompt), 'full redacted prompt is preserved in work_trail markdown')
-  })
-
-  it('preserves structured refusal details from streamTurnTrailIfChanged (requirement 4e32d1a5)', async () => {
+  it('skips phase:trail streaming on automation turns and omits raw work_trail on room command activity updates (decision 0c496777)', async () => {
     const fx = makeEnvFixture({ sessionId: SESS_ID })
     try {
       const t0 = Date.now()
-      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'check_job', id: CHECK_JOB_ID } }, fx.connDir)
+      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'automation_run', id: RUN_ID } }, fx.connDir)
       fs.writeFileSync(
         fx.transcriptPath,
         JSON.stringify({
@@ -726,51 +697,32 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
           tool_calls: [{ name: 'default_api:read_file', args: { Path: '/repo/a.ts' } }],
         }) + '\n',
       )
-      const refusalPayload = {
-        attempt_id: '99999999-9999-4999-8999-999999999999',
-        outcome: 'already_finalized',
-        reason: 'attempt_finalized',
-        terminal: true,
-        retryable: false,
-        awaiting_input: false,
-        delivery: { status: 'skipped', outcome: 'already_finalized', reason: 'attempt_finalized', terminal: true, retryable: false },
-        error: 'Turn already finalized',
-      }
-      let callCount = 0
-      const res = await streamTurnTrailIfChanged(fx.state, {
+      const autoRes = await streamTurnTrailIfChanged(fx.state, {
         connectionsDir: fx.connDir,
         home: fx.home,
         call: async () => {
-          callCount += 1
-          return { isError: true, content: [{ type: 'text', text: JSON.stringify(refusalPayload) }] }
+          throw new Error('automation_run must not post phase:trail')
         },
       })
-      assert.equal(callCount, 1)
-      assert.equal(res.streamed, false)
-      assert.equal(res.reason, 'server_refused')
-      assert.equal(res.attempt_id, '99999999-9999-4999-8999-999999999999')
-      assert.equal(res.refusal_reason, 'attempt_finalized')
-      assert.equal(res.outcome, 'already_finalized')
-      assert.equal(res.terminal, true)
-      assert.equal(res.retryable, false)
-      assert.equal(res.awaiting_input, false)
-      assert.deepEqual(res.delivery, refusalPayload.delivery)
-      assert.equal(res.refusal.error, 'Turn already finalized')
+      assert.equal(autoRes.streamed, false)
+      assert.equal(autoRes.reason, 'automation_turn')
 
-      // Second tick on the same terminal refusal stops retrying and returns the persisted refusal.
-      const second = await streamTurnTrailIfChanged(fx.state, {
+      // Ordinary room command streams structured trail_events for Activity without raw work_trail
+      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'command', id: CMD_MSG_ID } }, fx.connDir)
+      const posted = []
+      const cmdRes = await streamTurnTrailIfChanged(fx.state, {
         connectionsDir: fx.connDir,
         home: fx.home,
-        call: async () => {
-          callCount += 1
+        call: async (req) => {
+          posted.push(req)
           return { ok: true }
         },
       })
-      assert.equal(callCount, 1)
-      assert.equal(second.reason, 'server_refused')
-      assert.equal(second.attempt_id, '99999999-9999-4999-8999-999999999999')
-      assert.equal(second.terminal, true)
-      assert.equal(second.retryable, false)
+      assert.equal(cmdRes.streamed, true)
+      assert.equal(posted.length, 1)
+      assert.equal(posted[0].arguments.phase, 'trail')
+      assert.equal(posted[0].arguments.work_trail, undefined, 'must not send raw work_trail')
+      assert.ok(Array.isArray(posted[0].arguments.trail_events) && posted[0].arguments.trail_events.length > 0)
     } finally {
       fx.cleanup()
     }

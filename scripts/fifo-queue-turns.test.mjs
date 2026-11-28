@@ -451,9 +451,7 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
       assert.equal(stampedArgs.request_ref, undefined, 'must not stamp prior command request_ref')
       assert.equal(stampedArgs.provenance_ref, undefined, 'must not stamp prior command provenance_ref')
 
-      // 3. Tool activity + assistant reasoning in transcript streams live phase:'trail'
-      //    diagnostics (omitting command_turn_id & command_turn_unbound) while Stop stays
-      //    completely quiet in room chat (no phase:'answer' fallback reply).
+      // 3. Tool activity + assistant reasoning in transcript streams NO trail and posts NO Stop fallback reply.
       fs.appendFileSync(
         fx.transcriptPath,
         [
@@ -485,17 +483,9 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
           return { ok: true }
         },
       })
-      assert.equal(trailRes.streamed, true)
-      assert.equal(trailCalls.length, 1)
-      assert.equal(trailCalls[0].arguments.phase, 'trail')
-      assert.equal(trailCalls[0].arguments.command_turn_id, undefined)
-      assert.equal(trailCalls[0].arguments.command_turn_unbound, undefined)
-      assert.ok(String(trailCalls[0].arguments.message || '').trim().length > 0)
-      assert.equal(
-        trailCalls[0].arguments.trail_events.some((e) => e.name === 'claim_check_job'),
-        false,
-        'check-job plumbing tools stay out of trail_events',
-      )
+      assert.equal(trailRes.streamed, false)
+      assert.equal(trailRes.reason, 'check_job_turn')
+      assert.equal(trailCalls.length, 0)
 
       calls.length = 0
       const stopRes = await handleMirrorTurn('stop', hookInput, opts)

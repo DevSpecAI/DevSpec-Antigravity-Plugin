@@ -201,7 +201,7 @@ describe('a turn woken only by notices', () => {
     }
   })
 
-  it('streams phase:trail diagnostics without command_turn_id or command_turn_unbound on a standalone notice turn', async () => {
+  it('streams no trail on a standalone notice turn', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, noticeEntry(NOTICE_A), fx.connDir)
@@ -225,12 +225,9 @@ describe('a turn woken only by notices', () => {
           return { ok: true }
         },
       })
-      assert.equal(res.streamed, true)
-      assert.equal(calls.length, 1)
-      assert.equal(calls[0].arguments.phase, 'trail')
-      assert.equal(calls[0].arguments.command_turn_id, undefined)
-      assert.equal(calls[0].arguments.command_turn_unbound, undefined)
-      assert.ok(String(calls[0].arguments.message || '').trim().length > 0)
+      assert.equal(res.streamed, false)
+      assert.equal(res.reason, 'notice_turn')
+      assert.equal(calls.length, 0)
     } finally {
       fx.cleanup()
     }
@@ -347,7 +344,8 @@ describe('a notice that arrives while a command is being worked', () => {
 
       const answer = prePost(fx, { message: 'Done with your request.', complete_turn: true })
       assert.equal(answer.system_notice_ids, undefined, 'the command answer is never stamped')
-      assert.ok(answer.work_trail, 'the command answer keeps its trail')
+      assert.equal(answer.work_trail, undefined, 'raw work_trail is omitted')
+      assert.ok(Array.isArray(answer.trail_events) && answer.trail_events.length > 0, 'the command answer keeps its trail_events')
 
       // A host whose cached schema predates system_notice_ids sent the array as a string.
       const reply = prePost(fx, { message: 'Heads up: a finding on your work.', system_notice_ids: `["${NOTICE_A}"]` })
@@ -537,7 +535,7 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
     }
   })
 
-  it('ends a turn woken only by for-the-record notices with nothing in the room, while allowing live phase:trail diagnostics', async () => {
+  it('ends a turn woken only by for-the-record notices with nothing in the room, and no trail during it', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, labelled('for_the_record', NOTICE_A, NOTICE_B), fx.connDir)
@@ -562,11 +560,9 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
           return { ok: true }
         },
       })
-      assert.equal(trail.streamed, true)
-      assert.equal(trailCalls.length, 1)
-      assert.equal(trailCalls[0].arguments.phase, 'trail')
-      assert.equal(trailCalls[0].arguments.command_turn_id, undefined)
-      assert.equal(trailCalls[0].arguments.command_turn_unbound, undefined)
+      assert.equal(trail.streamed, false)
+      assert.equal(trail.reason, 'notice_turn')
+      assert.equal(trailCalls.length, 0)
 
       lastWords(fx, 'Linked the commit to the task.')
       assert.deepEqual(await stopCalls(fx), [], 'no reply, no answer')

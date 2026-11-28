@@ -1017,7 +1017,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(trailPosts[0].arguments.connection_id, connId)
       assert.equal(trailPosts[0].arguments.session_id, undefined)
       assert.equal(trailPosts[0].arguments.phase, 'trail')
-      assert.match(trailPosts[0].arguments.work_trail, /git status --porcelain/)
+      assert.equal(trailPosts[0].arguments.work_trail, undefined)
+      assert.match(trailPosts[0].arguments.message, /git status --porcelain/)
 
       // 3. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
       calls.length = 0
@@ -1103,7 +1104,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       }
 
       // 1. Even if .turn was missing when PostToolUse ran, inferTurnContextFromTranscript recovers noticeIds
-      //    and streams live phase:'trail' diagnostics (omitting command_turn_id & command_turn_unbound).
+      //    and suppresses trail streaming.
       await runPostToolDispatch(
         JSON.stringify({
           conversationId: convId,
@@ -1118,13 +1119,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
       )
       const markerAfterTool = readTurnMarker(connId, connectionsDir)
       assert.deepEqual(markerAfterTool?.noticeIds, [noticeId])
-      const firstTrails = calls.filter(
-        (c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail',
+      assert.equal(
+        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail').length,
+        0,
+        'notice turn tool call must never stream a phase:trail post',
       )
-      assert.equal(firstTrails.length, 1, 'standalone notice turn streams live phase:trail diagnostics')
-      assert.equal(firstTrails[0].arguments.command_turn_id, undefined)
-      assert.equal(firstTrails[0].arguments.command_turn_unbound, undefined)
-      assert.ok(String(firstTrails[0].arguments.message || '').trim().length > 0)
 
       // 2. Stop holds .turn open because background task `${convId}/task-2` is in flight!
       const stopHeld = await handleMirrorTurn(
@@ -1182,8 +1181,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
         'background task stdout containing owner_message JSON must not set otherWake on a notice turn',
       )
 
-      // 4. Tool call during the background-task continuation turn still preserves noticeIds
-      //    and streams updated phase:'trail' diagnostics (never phase:'answer').
+      // 4. Tool call during the background-task continuation turn still preserves noticeIds and sends no trail
       calls.length = 0
       await runPostToolDispatch(
         JSON.stringify({
@@ -1198,9 +1196,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { env: {}, home: tmpHome, call: mockCall },
       )
       assert.equal(
-        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail').length,
+        calls.filter((c) => c.name === 'post_session_message').length,
         0,
-        'background continuation of notice turn must never post a room chat answer',
+        'background continuation of notice turn must never post trail or room chat answer',
       )
 
       // 5. Final Stop reconciles the finished background task, ends the notice turn quietly without scraping terminal text, and completes the turn!
@@ -1863,8 +1861,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(trailRes.skipped, undefined)
       const trailCall = trailCalls.find((c) => c.name === 'post_session_message' && c.arguments.phase === 'trail')
       assert.ok(trailCall)
-      assert.ok(String(trailCall.arguments.work_trail).includes('app.ts'))
-      assert.equal(String(trailCall.arguments.work_trail).includes('quiet-deploy-log.txt'), false)
+      assert.equal(trailCall.arguments.work_trail, undefined)
+      assert.ok(JSON.stringify(trailCall.arguments.trail_events).includes('app.ts'))
+      assert.equal(JSON.stringify(trailCall.arguments.trail_events).includes('quiet-deploy-log.txt'), false)
 
       // 6. When the resumed room task finishes without calling post_session_message,
       //    Stop posts the fallback reply instead of suppressing it as a notice turn.
@@ -3272,10 +3271,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { home: tmpHome, env: {} },
       )
       const args = out?.hookSpecificOutput?.updatedInput?.Arguments
-      assert.ok(args?.work_trail, 'expected explicit reply to attach work_trail')
-      assert.ok(String(args.work_trail).includes('command-before.ts'))
-      assert.ok(String(args.work_trail).includes('command-after.ts'))
-      assert.equal(String(args.work_trail).includes('quiet-check-helper.ts'), false)
+      assert.equal(args?.work_trail, undefined, 'explicit reply omits raw work_trail')
+      assert.ok(Array.isArray(args?.trail_events) && args.trail_events.length > 0, 'expected explicit reply to attach trail_events')
+      assert.ok(JSON.stringify(args.trail_events).includes('command-before.ts'))
+      assert.ok(JSON.stringify(args.trail_events).includes('command-after.ts'))
+      assert.equal(JSON.stringify(args.trail_events).includes('quiet-check-helper.ts'), false)
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
