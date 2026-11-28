@@ -285,10 +285,10 @@ describe('active-turn FIFO queueing in devspec-remote-listen.mjs', () => {
       assert.deepEqual(fx.live.inbox_held_records, [heldBoth[1]])
       assert.equal(isCurrentTurnCheckJobOnly(CONN_ID, { dir: fx.connDir }), true)
       assert.equal(readRequestState(CONN_ID, { dir: fx.connDir }).current, null)
-      assert.equal(
-        mcpCalls.filter((c) => c.name === 'report_pickup').length,
-        0,
-        'a check job starts no command, so its delivery reports no pickup (item 71ce988c)',
+      assert.deepEqual(
+        mcpCalls.filter((c) => c.name === 'report_pickup').map((c) => c.arguments),
+        [{ connection_id: CONN_ID, work_subject: { kind: 'check_job', id: CHECK_JOB_ID } }],
+        'a check job reports its exact non-command work_subject pickup without naming or starting any waiting command (item 2145bd84)',
       )
 
       // 4. Check-job turn finishes -> next tick drains the queued system_notice with full identity intact!
@@ -302,10 +302,10 @@ describe('active-turn FIFO queueing in devspec-remote-listen.mjs', () => {
       assert.equal(fx.live.inbox_byte_offset, Buffer.byteLength(checkLine + noticeLine + commandLine, 'utf8'))
       assert.deepEqual(readTurnMarker(CONN_ID, fx.connDir).noticeIds, [NOTICE_ID])
       assert.equal(readRequestState(CONN_ID, { dir: fx.connDir }).current, null)
-      assert.equal(
-        mcpCalls.filter((c) => c.name === 'report_pickup').length,
-        0,
-        'a notice starts no command, so its delivery reports no pickup (item 71ce988c)',
+      assert.deepEqual(
+        mcpCalls.filter((c) => c.name === 'report_pickup').map((c) => c.arguments),
+        [{ connection_id: CONN_ID, work_subject: { kind: 'server_notice', id: NOTICE_ID } }],
+        'a server_notice reports its exact non-command work_subject pickup without naming or starting any waiting command (item 2145bd84)',
       )
     } finally {
       fx.cleanup()
@@ -451,7 +451,7 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
       assert.equal(stampedArgs.request_ref, undefined, 'must not stamp prior command request_ref')
       assert.equal(stampedArgs.provenance_ref, undefined, 'must not stamp prior command provenance_ref')
 
-      // 3. Tool activity + assistant reasoning in transcript streams NO room trail and posts NO Stop fallback reply.
+      // 3. Tool activity + assistant reasoning in transcript streams NO trail and posts NO Stop fallback reply.
       fs.appendFileSync(
         fx.transcriptPath,
         [
@@ -459,8 +459,11 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
             step_index: 11,
             type: 'PLANNER_RESPONSE',
             created_at: new Date(Date.now() + 1000).toISOString(),
-            thinking: 'Claiming and ruling the check job.',
-            tool_calls: [{ name: 'default_api:call_mcp_tool', args: { ServerName: 'devspec', ToolName: 'claim_check_job' } }],
+            thinking: 'Inspecting the linked specification before ruling.',
+            tool_calls: [
+              { name: 'default_api:call_mcp_tool', args: { ServerName: 'devspec', ToolName: 'claim_check_job' } },
+              { name: 'default_api:read_file', args: { Path: '/repo/docs/spec.md' } },
+            ],
           }),
           JSON.stringify({
             step_index: 12,
@@ -471,16 +474,18 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
         ].join('\n') + '\n',
       )
 
+      const trailCalls = []
       const trailRes = await streamTurnTrailIfChanged(fx.live, {
         connectionsDir: fx.connDir,
         home: fx.home,
         call: async (req) => {
-          calls.push(req)
+          trailCalls.push(req)
           return { ok: true }
         },
       })
       assert.equal(trailRes.streamed, false)
       assert.equal(trailRes.reason, 'check_job_turn')
+      assert.equal(trailCalls.length, 0)
 
       calls.length = 0
       const stopRes = await handleMirrorTurn('stop', hookInput, opts)
@@ -600,9 +605,9 @@ describe('Antigravity <conversationId>/task-<n> background launch & mid-turn rec
 // that survive a restart or a hand-off, and one per turn after a stale turn marker.
 // ---------------------------------------------------------------------------------
 
-/** A turn marker no reader counts as a running turn: no sign of life past 60 minutes. */
+/** A turn marker no reader counts as a running turn: no sign of life past 24 hours. */
 function writeStaleTurnMarker(connectionId, dir) {
-  const longAgo = Date.now() - 61 * 60 * 1000
+  const longAgo = Date.now() - 25 * 60 * 60 * 1000
   fs.writeFileSync(
     path.join(dir, `${connectionId}.turn`),
     JSON.stringify({ startedAt: longAgo, lastToolAt: longAgo, remoteTurn: true, otherWake: true }),

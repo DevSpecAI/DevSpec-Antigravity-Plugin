@@ -939,18 +939,17 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     }),
   ].join('\n')
 
-  it('extracts thinking summaries, toolAction/toolSummary, and subagent invocations', () => {
+  it('extracts toolAction/toolSummary and subagent invocations while dropping model thinking (decision 0c496777)', () => {
     const { events, markdown } = extractAntigravityTrailFromTranscript(sampleTranscript, {
       sinceIso: '2026-10-13T22:00:01.000Z',
     })
-    assert.equal(events.length, 3)
-    assert.equal(events[0].kind, 'thinking')
-    assert.match(events[0].label, /inspect the remote poller script/)
-    assert.equal(events[1].kind, 'tool')
-    assert.equal(events[1].action, 'Viewing devspec-remote-poll.mjs')
-    assert.equal(events[2].kind, 'subagent')
-    assert.equal(events[2].role, 'Plugin Architecture Researcher')
-    assert.match(markdown, /> 💭 Let us inspect the remote poller script/)
+    assert.equal(events.length, 2)
+    assert.equal(events.some((e) => e.kind === 'thinking'), false)
+    assert.equal(events[0].kind, 'tool')
+    assert.equal(events[0].action, 'Viewing devspec-remote-poll.mjs')
+    assert.equal(events[1].kind, 'subagent')
+    assert.equal(events[1].role, 'Plugin Architecture Researcher')
+    assert.equal(markdown.includes('Let us inspect the remote poller script'), false)
     assert.match(markdown, /✓ `read` — `\/tmp\/foo\.mjs` → Viewing devspec-remote-poll\.mjs/)
     assert.match(markdown, /✓ `invoke_subagent` — `Plugin Architecture Researcher`/)
   })
@@ -978,7 +977,7 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     assert.equal(calls[0].name, 'post_session_message')
     assert.equal(calls[0].arguments.phase, 'trail')
     assert.equal(calls[0].arguments.connection_id, ME)
-    assert.equal(calls[0].arguments.trail_events.length, 3)
+    assert.equal(calls[0].arguments.trail_events.length, 2)
 
     // Calling again with the same signature does not re-post
     const second = await streamTurnTrailIfChanged({
@@ -1350,21 +1349,23 @@ describe('Parity 3: room transcript, 4-tier instruction files, repository contex
     assert.equal(res.session_id, '7069bedd-878d-4c5a-b52c-b5cfc1bcd544')
   })
 
-  it('keeps held turns active indefinitely without a clock cutoff, expires unheld dead-air turns at 60m, and keeps >10m turns active via lastToolAt', async () => {
+  it('keeps held turns active indefinitely without a clock cutoff, expires unheld dead-air turns at 24h, and keeps >24h turns active via lastToolAt', async () => {
     const now = 1_700_000_000_000
-    const fourHoursAgo = now - 4 * 60 * 60 * 1000
+    const twentyFiveHoursAgo = now - 25 * 60 * 60 * 1000
+    const fourteenHoursAgo = now - 14 * 60 * 60 * 1000
     const ninetyMinsAgo = now - 90 * 60 * 1000
     const thirtyMinsAgo = now - 30 * 60 * 1000
     const fiveSecsAgo = now - 5_000
 
     // A held turn waiting on background work or a wait timer never expires on a clock
-    assert.equal(isTurnMarkerActive({ startedAt: fourHoursAgo, held: true }, now), true)
-    // Without lastToolAt, an unheld 90-minute-old turn marker expires at MAX_TURN_MS (60m)
-    assert.equal(isTurnMarkerActive({ startedAt: ninetyMinsAgo }, now), false)
-    // Within 60m or with recent lastToolAt, an unheld turn remains active
-    assert.equal(isTurnMarkerActive({ startedAt: thirtyMinsAgo }, now), true)
+    assert.equal(isTurnMarkerActive({ startedAt: twentyFiveHoursAgo, held: true }, now), true)
+    // Without lastToolAt, an unheld 25-hour-old turn marker expires at MAX_TURN_MS (24h)
+    assert.equal(isTurnMarkerActive({ startedAt: twentyFiveHoursAgo }, now), false)
+    // Within 24h (e.g. 90m or 14h deep reasoning/build) or with recent lastToolAt, an unheld turn remains active
+    assert.equal(isTurnMarkerActive({ startedAt: ninetyMinsAgo }, now), true)
+    assert.equal(isTurnMarkerActive({ startedAt: fourteenHoursAgo }, now), true)
     assert.equal(
-      isTurnMarkerActive({ startedAt: ninetyMinsAgo, lastToolAt: fiveSecsAgo }, now),
+      isTurnMarkerActive({ startedAt: twentyFiveHoursAgo, lastToolAt: fiveSecsAgo }, now),
       true,
     )
 

@@ -454,14 +454,14 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
         }
       }
     }
-    if (!next.work_trail && !next.trail_events) {
+    if (!next.trail_events) {
       const tPath =
         parseTranscriptPath(JSON.stringify(input)) ||
         connState?.transcript_path ||
         inferAntigravityTranscriptPath(conversationId || connState?.local_id)
       if (tPath && fs.existsSync(tPath)) {
         try {
-          const { events, markdown } = extractAntigravityTrailFromTranscript(
+          const { events } = extractAntigravityTrailFromTranscript(
             fs.readFileSync(tPath, 'utf8'),
             {
               sinceMs: turnMarker?.startedAt ?? null,
@@ -470,8 +470,8 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
               transcriptPath: tPath,
             },
           )
-          if (markdown && events.length > 0) {
-            next = { ...next, work_trail: markdown, trail_events: events }
+          if (events.length > 0) {
+            next = { ...next, trail_events: events }
             trailAttached = true
           }
         } catch {

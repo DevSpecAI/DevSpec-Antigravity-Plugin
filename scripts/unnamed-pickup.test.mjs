@@ -84,7 +84,24 @@ function devspecActivity() {
   const pickedUp = (attempt, outcome = 'picked_up') => ({ attempt_id: attempt.id, phase: 'working', outcome })
 
   function reportPickup(args) {
+    const hasNonCommandSubject =
+      args.work_subject &&
+      typeof args.work_subject === 'object' &&
+      args.work_subject.kind !== 'command'
+    if (
+      hasNonCommandSubject &&
+      (args.command_turn_id ||
+        args.command_message_id ||
+        args.attempt_id ||
+        args.local_activity_version !== undefined ||
+        args.speech_scope)
+    ) {
+      throw new Error(`test stand-in: mixed non-command work_subject with exact identity ${JSON.stringify(args)}`)
+    }
     if (args.command_turn_id) {
+      if (args.work_subject !== undefined) {
+        throw new Error(`test stand-in: room command report_pickup must not mix work_subject: ${JSON.stringify(args)}`)
+      }
       const target = attempts.find(
         (attempt) =>
           isOpen(attempt) &&
@@ -96,6 +113,26 @@ function devspecActivity() {
       if (target.phase === 'working') return pickedUp(target, 'already_working')
       target.phase = 'working'
       return pickedUp(target)
+    }
+    if (hasNonCommandSubject) {
+      // DevSpecV2 PR #1708: non-command work_subject opens/refreshes a source-less working
+      // attempt with mayStartWaitingCommand=false and spareSourceBoundCommands=true.
+      const working = newest(attempts.filter((attempt) => attempt.phase === 'working'))
+      if (working) {
+        if (!working.sourceMessageId) working.workSubject = args.work_subject
+        return pickedUp(working, 'already_working')
+      }
+      supersede(null, { spareWaitingCommands: true })
+      const opened = {
+        id: `sourceless-${++order}`,
+        order,
+        phase: 'working',
+        sourceMessageId: null,
+        commandTurnId: null,
+        workSubject: args.work_subject,
+      }
+      attempts.push(opened)
+      return pickedUp(opened)
     }
     if (args.attempt_id || args.local_activity_version !== undefined || args.speech_scope) {
       throw new Error(`test stand-in: unexpected exact pickup ${JSON.stringify(args)}`)
@@ -170,12 +207,22 @@ const completionsIn = (calls) =>
     .filter((call) => call.name === 'report_complete')
     .map(({ arguments: { connection_id: _connection, reason: _reason, ...identity } }) => identity)
 
-/** Every pickup the plugin sends names the command it starts. */
-function assertEveryPickupNamesACommand(calls) {
+/** Every pickup the plugin sends is strictly scoped: either a named command OR a non-command work_subject (never unnamed, never mixed). */
+function assertEveryPickupIsScoped(calls) {
   for (const identity of pickupsIn(calls)) {
+    const isCommandPickup =
+      typeof identity.command_turn_id === 'string' &&
+      typeof identity.command_message_id === 'string' &&
+      identity.work_subject === undefined
+    const isNonCommandPickup =
+      identity.work_subject &&
+      typeof identity.work_subject === 'object' &&
+      identity.work_subject.kind !== 'command' &&
+      identity.command_turn_id === undefined &&
+      identity.command_message_id === undefined
     assert.ok(
-      typeof identity.command_turn_id === 'string' && typeof identity.command_message_id === 'string',
-      `a pickup that names no command can start one that is waiting: ${JSON.stringify(identity)}`,
+      isCommandPickup || isNonCommandPickup,
+      `a pickup must name either a command or a non-command work_subject (never unnamed or mixed): ${JSON.stringify(identity)}`,
     )
   }
 }
@@ -276,12 +323,61 @@ function noticeEntry(audience) {
   }
 }
 
-/** Every kind of wake that no room command started. */
+function systemNoticeEntry() {
+  return {
+    type: 'canonical_system_notices',
+    connection_id: CONNECTION,
+    session_id: null,
+    execute_notice_ids: [NOTICE_ID],
+    ingress: {
+      envelope_id: '8b48f5da-53fb-4480-97da-6a95bb8d4132',
+      system_notices: [
+        {
+          version: 1,
+          kind: 'unlinked_commit_item_review',
+          notice_id: NOTICE_ID,
+          commit_sha: 'abcdef1234567890',
+          task_id: '34343434-3434-4434-8434-343434343434',
+          task_title: 'Review unlinked commit',
+          branch: 'feat/test',
+          summary: 'Review whether this unlinked commit belongs to your claimed task.',
+          prompt: 'Check the commit and link if needed.',
+          allowed_outcomes: ['link_commit'],
+          allowed_tools: ['add_commit_reference'],
+          audience: 'for_the_record',
+        },
+      ],
+    },
+  }
+}
+
+/** Every kind of wake that no room command started, with its exact expected wire work_subject. */
 const WAKES = [
-  { name: 'a check job', entry: checkJobEntry },
-  { name: 'an automation run', entry: automationRunEntry },
-  { name: 'a notice that needs a person', entry: () => noticeEntry('needs_person') },
-  { name: 'a notice for the record', entry: () => noticeEntry('for_the_record') },
+  {
+    name: 'a check job',
+    entry: checkJobEntry,
+    expectedSubject: { kind: 'check_job', id: CHECK_JOB_ID },
+  },
+  {
+    name: 'an automation run',
+    entry: automationRunEntry,
+    expectedSubject: { kind: 'automation_run', id: fixtureAutomationDispatch().run_id },
+  },
+  {
+    name: 'a server_notice that needs a person',
+    entry: () => noticeEntry('needs_person'),
+    expectedSubject: { kind: 'server_notice', id: NOTICE_ID },
+  },
+  {
+    name: 'a server_notice for the record',
+    entry: () => noticeEntry('for_the_record'),
+    expectedSubject: { kind: 'server_notice', id: NOTICE_ID },
+  },
+  {
+    name: 'a system_notice (unlinked_commit_item_review)',
+    entry: systemNoticeEntry,
+    expectedSubject: { kind: 'system_notice', id: NOTICE_ID },
+  },
 ]
 
 function tempDir() {
@@ -355,24 +451,31 @@ async function listenerDelivers(dir, devspec, entries) {
   return delivered
 }
 
-describe('a wake no room command started never starts a waiting command (item 71ce988c)', () => {
+describe('a wake no room command started never starts a waiting command (item 71ce988c / 2145bd84)', () => {
   for (const wake of WAKES) {
-    it(`the listener hands over ${wake.name} without starting the command waiting behind it`, async () => {
+    it(`the listener hands over ${wake.name} with its exact work_subject without starting the command waiting behind it`, async () => {
       const dir = tempDir()
       try {
         const devspec = devspecActivity()
         devspec.commandWaiting(TURN_B, WAITING_MESSAGE)
         const delivered = await listenerDelivers(dir, devspec, [wake.entry()])
         assert.equal(delivered.length, 1, `${wake.name} reaches the agent`)
-        assert.ok(readTurnMarker(CONNECTION, dir), 'and starts a turn')
+        const marker = readTurnMarker(CONNECTION, dir)
+        assert.ok(marker, 'and starts a turn')
+        assert.deepEqual(marker.workSubject, wake.expectedSubject, 'persists exact workSubject on .turn')
         assert.equal(devspec.phaseOf(WAITING_MESSAGE), 'pending', 'the waiting command is still waiting')
-        assert.deepEqual(pickupsIn(devspec.calls), [], 'no pickup: nothing names a command to start')
+        assert.deepEqual(
+          pickupsIn(devspec.calls),
+          [{ work_subject: wake.expectedSubject }],
+          'reports exact non-command work_subject pickup (never unnamed, never naming a command)',
+        )
+        assertEveryPickupIsScoped(devspec.calls)
       } finally {
         fs.rmSync(dir, { recursive: true, force: true })
       }
     })
 
-    it(`the poller reports ${wake.name}'s turn from start to end without starting the waiting command`, async () => {
+    it(`the poller reports ${wake.name}'s turn with work_subject and progress_marker from start to end without starting the waiting command`, async () => {
       const dir = tempDir()
       try {
         const devspec = devspecActivity()
@@ -384,13 +487,20 @@ describe('a wake no room command started never starts a waiting command (item 71
         await look()
         assert.equal(devspec.phaseOf(WAITING_MESSAGE), 'pending', 'the waiting command is still waiting')
         assert.ok(isTurnMarkerActive(readTurnMarker(CONNECTION, dir)), 'the turn is still running')
-        assertEveryPickupNamesACommand(devspec.calls)
+        assert.deepEqual(pickupsIn(devspec.calls), [{ work_subject: wake.expectedSubject }])
+        const keepalives = devspec.calls.filter((call) => call.name === 'report_keepalive')
+        assert.equal(keepalives.length, 2, 'renews non-command working attempt on subsequent beats')
+        for (const ka of keepalives) {
+          assert.deepEqual(ka.arguments.work_subject, wake.expectedSubject)
+          assert.ok(typeof ka.arguments.progress_marker === 'string' && ka.arguments.progress_marker.length > 0)
+        }
+        assertEveryPickupIsScoped(devspec.calls)
 
         clearTurnMarker(CONNECTION, dir)
         await look()
         assert.deepEqual(completionsIn(devspec.calls), [{ command_turn_unbound: true }], 'its end closes only activity no command started')
         assert.equal(devspec.phaseOf(WAITING_MESSAGE), 'pending', 'and leaves the waiting command waiting')
-        assertEveryPickupNamesACommand(devspec.calls)
+        assertEveryPickupIsScoped(devspec.calls)
       } finally {
         fs.rmSync(dir, { recursive: true, force: true })
       }
@@ -425,12 +535,12 @@ describe('a wake no room command started never starts a waiting command (item 71
 
       assert.equal(devspec.phaseOf(WAITING_MESSAGE), 'pending', 'command 2 is still waiting')
       assert.ok(isTurnMarkerActive(readTurnMarker(CONNECTION, dir)), 'the turn is still running')
-      assertEveryPickupNamesACommand(devspec.calls)
+      assertEveryPickupIsScoped(devspec.calls)
 
       clearTurnMarker(CONNECTION, dir)
       await look()
       assert.equal(devspec.phaseOf(WAITING_MESSAGE), 'pending', 'its end leaves command 2 waiting')
-      assertEveryPickupNamesACommand(devspec.calls)
+      assertEveryPickupIsScoped(devspec.calls)
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

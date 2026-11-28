@@ -165,7 +165,7 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
     }
   })
 
-  it('unwraps call_mcp_tool for devspec, writes explicit-reply marker, and attaches work_trail + trail_events on post_session_message', () => {
+  it('unwraps call_mcp_tool for devspec, writes explicit-reply marker, and attaches trail_events (without raw work_trail) on post_session_message', () => {
     const fx = makeFixture()
     try {
       const transcriptPath = path.join(fx.home, 'transcript.jsonl')
@@ -237,8 +237,9 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
         provider: 'google',
         id: 'Gemini 4 Argon',
       })
-      assert.match(res.overwrite.Arguments.work_trail, /Reading room state/)
-      assert.equal(res.overwrite.Arguments.trail_events.length, 2)
+      assert.equal(res.overwrite.Arguments.work_trail, undefined)
+      assert.equal(res.overwrite.Arguments.trail_events.length, 1)
+      assert.equal(res.overwrite.Arguments.trail_events.some((e) => e.kind === 'thinking'), false)
       assert.equal(
         fs.existsSync(path.join(fx.connDir, `${CONN_ID}.explicit-reply`)),
         true,

@@ -58,15 +58,30 @@ export function localTurnScope(state, sessionId) {
  * capability and returns the parsed result. The server refuses a start that does
  * not name the connection's newest attempt and says which one that is; a start
  * made at prompt time is current by definition, so it adopts that reference once.
+ *
+ * When admission is refused (including after the one `predecessor_changed` retry
+ * is exhausted), invokes `onRefusal(lastReceipt)` with the complete unmodified
+ * structured receipt before returning `null` (requirement 4e32d1a5).
  */
 export async function startLocalTurn({
   scope,
   previousAttemptId = null,
   call,
   attemptId = randomUUID(),
+  onRefusal = null,
 }) {
   if (!scope || typeof call !== 'function') return null
   let previous = uuid(previousAttemptId)
+  let lastRefusal = null
+  const emitRefusal = (refusal) => {
+    if (refusal && typeof refusal === 'object' && !Array.isArray(refusal) && typeof onRefusal === 'function') {
+      try {
+        onRefusal(refusal)
+      } catch {
+        /* refusal reporting never throws out of admission */
+      }
+    }
+  }
   for (let retry = 0; retry < 2; retry++) {
     let result
     try {
@@ -77,24 +92,46 @@ export async function startLocalTurn({
         attempt_id: attemptId,
         previous_attempt_id: previous,
       })
-    } catch {
+    } catch (err) {
+      const errRefusal =
+        (err && typeof err === 'object' && err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+          ? err.details
+          : null) ||
+        (err && typeof err === 'object' && err.refusal && typeof err.refusal === 'object' && !Array.isArray(err.refusal)
+          ? err.refusal
+          : null) ||
+        (err && typeof err === 'object' && err.raw && typeof err.raw === 'object' && !Array.isArray(err.raw)
+          ? err.raw
+          : null)
+      emitRefusal(errRefusal || lastRefusal)
+      return null
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      emitRefusal(lastRefusal)
       return null
     }
     if (
-      !result ||
-      typeof result !== 'object' ||
-      result.connection_id !== scope.connection_id ||
-      result.attempt_id !== attemptId ||
-      result.expected_session_id !== scope.expected_session_id
+      result.connection_id === scope.connection_id &&
+      result.attempt_id === attemptId &&
+      result.expected_session_id === scope.expected_session_id &&
+      result.status === 'working'
     ) {
-      return null
-    }
-    if (result.status === 'working') {
       return { attempt_id: attemptId, session_id: scope.expected_session_id }
     }
-    if (result.status !== 'predecessor_changed' || !uuid(result.previous_attempt_id)) return null
+    lastRefusal = result
+    if (
+      result.connection_id !== scope.connection_id ||
+      result.attempt_id !== attemptId ||
+      result.expected_session_id !== scope.expected_session_id ||
+      result.status !== 'predecessor_changed' ||
+      !uuid(result.previous_attempt_id)
+    ) {
+      emitRefusal(lastRefusal)
+      return null
+    }
     previous = result.previous_attempt_id
   }
+  emitRefusal(lastRefusal)
   return null
 }
 

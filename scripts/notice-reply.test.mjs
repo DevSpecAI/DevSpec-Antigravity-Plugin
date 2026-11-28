@@ -201,13 +201,31 @@ describe('a turn woken only by notices', () => {
     }
   })
 
-  it('streams no trail, which the server would file under the previous command', async () => {
+  it('streams no trail on a standalone notice turn', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, noticeEntry(NOTICE_A), fx.connDir)
+      fs.appendFileSync(
+        fx.transcriptPath,
+        `${JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(Date.now() + 1000).toISOString(),
+          thinking: 'Checking the held branch before replying.',
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/index.ts' } }],
+        })}\n`,
+      )
       const calls = []
       const state = JSON.parse(fs.readFileSync(path.join(fx.connDir, `${CONN_ID}.json`), 'utf8'))
-      const res = await streamTurnTrailIfChanged(state, { connectionsDir: fx.connDir, home: fx.home, call: async (c) => calls.push(c) })
+      const res = await streamTurnTrailIfChanged(state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async (c) => {
+          calls.push(c)
+          return { ok: true }
+        },
+      })
+      assert.equal(res.streamed, false)
       assert.equal(res.reason, 'notice_turn')
       assert.equal(calls.length, 0)
     } finally {
@@ -326,7 +344,8 @@ describe('a notice that arrives while a command is being worked', () => {
 
       const answer = prePost(fx, { message: 'Done with your request.', complete_turn: true })
       assert.equal(answer.system_notice_ids, undefined, 'the command answer is never stamped')
-      assert.ok(answer.work_trail, 'the command answer keeps its trail')
+      assert.equal(answer.work_trail, undefined, 'raw work_trail is omitted')
+      assert.ok(Array.isArray(answer.trail_events) && answer.trail_events.length > 0, 'the command answer keeps its trail_events')
 
       // A host whose cached schema predates system_notice_ids sent the array as a string.
       const reply = prePost(fx, { message: 'Heads up: a finding on your work.', system_notice_ids: `["${NOTICE_A}"]` })
@@ -521,9 +540,27 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
     try {
       recordTurnWake(CONN_ID, labelled('for_the_record', NOTICE_A, NOTICE_B), fx.connDir)
       assert.deepEqual(currentTurnNoticeIds(CONN_ID, { dir: fx.connDir }), [NOTICE_A, NOTICE_B])
+      fs.appendFileSync(
+        fx.transcriptPath,
+        `${JSON.stringify({
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(Date.now() + 1000).toISOString(),
+          thinking: 'Linking the commit silently.',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'git log -1' } }],
+        })}\n`,
+      )
       const state = JSON.parse(fs.readFileSync(path.join(fx.connDir, `${CONN_ID}.json`), 'utf8'))
       const trailCalls = []
-      const trail = await streamTurnTrailIfChanged(state, { connectionsDir: fx.connDir, home: fx.home, call: async (c) => trailCalls.push(c) })
+      const trail = await streamTurnTrailIfChanged(state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async (c) => {
+          trailCalls.push(c)
+          return { ok: true }
+        },
+      })
+      assert.equal(trail.streamed, false)
       assert.equal(trail.reason, 'notice_turn')
       assert.equal(trailCalls.length, 0)
 

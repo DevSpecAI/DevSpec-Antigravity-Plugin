@@ -56,6 +56,7 @@ import {
 import { ensurePrivateDir, writePrivateText } from './private-state.mjs'
 import { recordDeliveredBatchRequests, setCurrentRequest, UNSTATED } from './requests.mjs'
 import { commandPickupIdentity, commandTurnsFromEntry } from './turn-completion.mjs'
+import { nonCommandWorkSubjectFromEntry, TURN_ACTIVITY_REQUEST_TIMEOUT_MS } from './work-subject.mjs'
 import { autoConnectAtStartup, connectAtStartupEnabled } from './session-start.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
@@ -950,12 +951,36 @@ export async function processListenerInboxTick(
         )
         queueState.lastDeliveryError = null
       }
-      // A command names itself, so the pickup starts exactly the command this turn was
-      // given and never one that arrived behind it (commandPickupIdentity). A check job,
-      // notice or automation run starts no command, so it gets no pickup at all: one
-      // naming nothing starts whichever command is newest and waiting (item 71ce988c).
+      // A room command names itself (`command_turn_id` + `command_message_id`, never
+      // mixed with `work_subject`), starting exactly the command this turn was given
+      // and sparing any waiting behind it (commandPickupIdentity). A standalone
+      // non-command wake (server_notice, system_notice, check_job, automation_run)
+      // opens a source-less working attempt tagged with its exact `work_subject` —
+      // never an unnamed pickup, so waiting room commands stay untouched (decision
+      // 6459a009, item 2145bd84).
+      //
+      // CRITICAL (decisions 6459a009 & a2d9f38f): when a check job or notice is
+      // delivered during a mid-wait pause while a parent turn is parked waiting on
+      // background work (`existingMarker.held === true` or `existingMarker.heldParent`),
+      // the parent room-command/local attempt is STILL working on the server. Calling
+      // `report_pickup({ work_subject })` here would reuse that still-working attempt
+      // and stamp the check/notice onto the person's command, so skip the pickup here.
+      const existingMarkerBeforeWake = readTurnMarker(connectionId, connectionsDir)
+      const parkedParentActive = Boolean(
+        existingMarkerBeforeWake &&
+          (existingMarkerBeforeWake.held === true || existingMarkerBeforeWake.heldParent),
+      )
       const startsCommand = commandPickupIdentity(commandTurnsFromEntry(rec.entry))
-      if (startsCommand.command_turn_id && live?.token && live?.mcp_url) {
+      const nonCommandSubject =
+        startsCommand.command_turn_id || parkedParentActive
+          ? null
+          : nonCommandWorkSubjectFromEntry(rec.entry)
+      const pickupArgs = startsCommand.command_turn_id
+        ? { connection_id: connectionId, ...startsCommand }
+        : nonCommandSubject
+          ? { connection_id: connectionId, work_subject: nonCommandSubject }
+          : null
+      if (pickupArgs && live?.token && live?.mcp_url) {
         callMcp({
           mcpUrl: live.mcp_url,
           token: live.token,
@@ -963,8 +988,8 @@ export async function processListenerInboxTick(
             ? { connectionCapability: live.connection_capability }
             : {}),
           name: 'report_pickup',
-          arguments: { connection_id: connectionId, ...startsCommand },
-          timeoutMs: 5_000,
+          arguments: pickupArgs,
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         }).catch(() => {})
       }
     }
