@@ -3693,7 +3693,7 @@ export async function streamTurnTrailIfChanged(
     ...(state.session_id ? { session_id: state.session_id } : {}),
     agent_name: AGENT_NAME,
     phase: 'trail',
-    message: fitPostMessage(trailMessage),
+    message: trailMessage,
     trail_events: trail.events,
     ...(isLocalMirroredTurn ? { command_turn_unbound: true, local_turn: true } : {}),
     ...(telemetry?.model?.id
