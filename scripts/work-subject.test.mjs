@@ -56,6 +56,7 @@ import {
 } from './mirror-turn.mjs'
 import { runPostToolDispatch } from './post-tool-dispatch.mjs'
 import {
+  extractKeepaliveErrorRefusal,
   isNonCommandWorkSubject,
   isTurnMarkerActive,
   normalizeWorkSubject,
@@ -1145,6 +1146,29 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.ok(stderrText.includes('predecessor_changed'), 'stderr must surface predecessor_changed')
       assert.ok(stderrText.includes(PREV_2), 'stderr must surface final previous_attempt_id')
       assert.ok(!stderrText.includes('dvsc_test_cap'), 'credentials must never leak')
+
+      // Thrown McpToolRefusalError carries structured details in err.details
+      const errDetails = {
+        error: 'Local pickup refused',
+        status: 'foreground_owned',
+        owner_attempt_id: PREV_2,
+        retryable: false,
+      }
+      const mcpErr = new McpToolRefusalError(JSON.stringify(errDetails), errDetails)
+      assert.deepEqual(extractKeepaliveErrorRefusal(mcpErr), errDetails)
+      const thrownSeen = []
+      assert.equal(
+        await startLocalTurn({
+          scope,
+          attemptId: ATTEMPT,
+          onRefusal: (r) => thrownSeen.push(r),
+          call: async () => {
+            throw mcpErr
+          },
+        }),
+        null,
+      )
+      assert.deepEqual(thrownSeen, [errDetails])
     } finally {
       process.stderr.write = origWrite
       fx.cleanup()

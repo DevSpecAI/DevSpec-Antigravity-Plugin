@@ -86,6 +86,9 @@ export function parseKeepaliveRefusal(response) {
 /** Extract a structured refusal object from a thrown error (`McpToolRefusalError`), or null. */
 export function extractKeepaliveErrorRefusal(err) {
   if (!err || typeof err !== 'object') return null
+  if (err.details && typeof err.details === 'object' && !Array.isArray(err.details)) {
+    return err.details
+  }
   if (err.refusal && typeof err.refusal === 'object' && !Array.isArray(err.refusal)) {
     return err.refusal
   }
