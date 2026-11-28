@@ -25,6 +25,7 @@ import { resolveOwnConnectionId } from './launch-guard.mjs'
 import {
   currentTurnStampNoticeIds,
   explicitReplyMarkerPath,
+  extractThrownTrailRefusal,
   findLatestToolCallStepMs,
   inferTurnContextFromTranscript,
   isNoticeReplyToolCall,
@@ -299,14 +300,31 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
     }
     if (state) {
       try {
-        await streamTurnTrailIfChanged(state, {
+        const trailResult = await streamTurnTrailIfChanged(state, {
           connectionsDir,
           home,
           now,
           ...(call ? { call } : {}),
         })
-      } catch {
-        /* non-fatal */
+        if (trailResult && !trailResult.streamed && trailResult.refusal) {
+          process.stderr.write(
+            `[devspec-trail] ${JSON.stringify({
+              reason: trailResult.reason,
+              refusal: trailResult.refusal,
+            })}\n`,
+          )
+        }
+      } catch (err) {
+        const refusal = extractThrownTrailRefusal(err, [
+          state.auth_token,
+          state.connection_capability,
+        ])
+        process.stderr.write(
+          `[devspec-trail] ${JSON.stringify({
+            reason: 'server_refused',
+            refusal,
+          })}\n`,
+        )
       }
     }
   }

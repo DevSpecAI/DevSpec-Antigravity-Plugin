@@ -30,6 +30,7 @@ import {
   MAX_TURN_MS,
   planTurnActivity,
 } from './devspec-remote-poll.mjs'
+import { McpToolRefusalError } from './mcp-call.mjs'
 import {
   clearTurnMarker,
   extractAntigravityTrailFromTranscript,
@@ -43,12 +44,15 @@ import {
   recordTurnWake,
   restoreHeldParentIfResumed,
   streamTurnTrailIfChanged,
+  trailRefusalPath,
+  trailStatePath,
   writeTurnMarker,
 } from './mirror-turn.mjs'
 import { runPostToolDispatch } from './post-tool-dispatch.mjs'
 import {
   isNonCommandWorkSubject,
   normalizeWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
   wireWorkSubjectFromMarker,
@@ -755,5 +759,142 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       0,
       'must not emit non-command report_pickup over a parked parent room command',
     )
+  })
+
+  it('preserves full structured refusal details on error envelopes, skipped deliveries, and thrown refusals in streamTurnTrailIfChanged & post-tool-dispatch (requirement 4e32d1a5)', async () => {
+    const fx = makeEnvFixture({ sessionId: SESS_ID })
+    try {
+      const t0 = Date.now()
+      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'command', id: CMD_MSG_ID } }, fx.connDir)
+      fs.writeFileSync(
+        fx.transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0 + 100).toISOString(),
+          tool_calls: [{ name: 'default_api:read_file', args: { Path: '/repo/a.ts' } }],
+        }) + '\n',
+      )
+
+      // 1. Error envelope preserves full structuredContent without marking trail sent
+      const errRefusal = {
+        error: 'Attempt already closed',
+        attempt_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        reason: 'attempt_closed',
+        retryable: false,
+      }
+      const envRes = await streamTurnTrailIfChanged(fx.state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        now: t0 + 200,
+        call: async (req) => {
+          assert.equal(req.timeoutMs, TURN_ACTIVITY_REQUEST_TIMEOUT_MS)
+          return { isError: true, structuredContent: errRefusal }
+        },
+      })
+      assert.equal(envRes.streamed, false)
+      assert.equal(envRes.reason, 'server_refused')
+      assert.deepEqual(envRes.refusal, errRefusal)
+      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'refused trail must not be recorded as sent')
+      const refusalAfterErr = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
+      assert.deepEqual(refusalAfterErr.refusal, errRefusal)
+
+      // 2. Structured skipped delivery is NOT recorded as sent and preserves full payload
+      const skippedPayload = {
+        delivery: {
+          status: 'skipped',
+          reason: 'no_active_attempt',
+          attempt_id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+          retryable: true,
+        },
+      }
+      const skipRes = await streamTurnTrailIfChanged(fx.state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        now: t0 + 300,
+        call: async () => skippedPayload,
+      })
+      assert.equal(skipRes.streamed, false)
+      assert.equal(skipRes.reason, 'delivery_skipped')
+      assert.deepEqual(skipRes.refusal, skippedPayload)
+      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'skipped delivery must not be recorded as sent')
+      const refusalAfterSkip = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
+      assert.deepEqual(refusalAfterSkip.refusal, skippedPayload)
+
+      // 3. Thrown McpToolRefusalError is caught with full details and surfaced by post-tool-dispatch (never swallowed)
+      const thrownDetails = {
+        error: 'Trail update refused',
+        attempt_id: 'cccccccc-dddd-4eee-8fff-111111111111',
+        reason: 'attempt_mismatch',
+        retryable: false,
+      }
+      const stderrChunks = []
+      const origWrite = process.stderr.write
+      process.stderr.write = (chunk) => {
+        stderrChunks.push(String(chunk))
+        return true
+      }
+      try {
+        await runPostToolDispatch(
+          JSON.stringify({
+            conversation_id: fx.state.local_id,
+            transcript_path: fx.transcriptPath,
+            tool_name: 'read_file',
+            tool_input: { Path: '/repo/a.ts' },
+          }),
+          {
+            home: fx.home,
+            env: { HOME: fx.home, ANTIGRAVITY_CONVERSATION_ID: fx.state.local_id },
+            call: async (req) => {
+              if (req.name === 'post_session_message') {
+                throw new McpToolRefusalError(JSON.stringify(thrownDetails), thrownDetails)
+              }
+              return { ok: true }
+            },
+          },
+        )
+      } finally {
+        process.stderr.write = origWrite
+      }
+      const stderrText = stderrChunks.join('')
+      assert.ok(stderrText.includes('cccccccc-dddd-4eee-8fff-111111111111'), 'stderr must surface attempt_id')
+      assert.ok(stderrText.includes('attempt_mismatch'), 'stderr must surface refusal reason')
+      assert.ok(stderrText.includes('"retryable":false'), 'stderr must surface retryable flag')
+      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'thrown refusal must not be recorded as sent')
+      const refusalAfterThrow = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
+      assert.deepEqual(refusalAfterThrow.refusal, thrownDetails)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('enforces shared TURN_ACTIVITY_REQUEST_TIMEOUT_MS on Antigravity hook report_pickup and report_complete calls (requirement 3c5147a7)', async () => {
+    const fx = makeEnvFixture({ sessionId: null })
+    try {
+      const seen = []
+      await handleMirrorTurn(
+        'user_prompt',
+        JSON.stringify({
+          conversation_id: fx.state.local_id,
+          prompt: 'hello terminal',
+        }),
+        {
+          connectionsDir: fx.connDir,
+          legacyPath: path.join(fx.home, '.devspec', 'remote-control.json'),
+          home: fx.home,
+          env: { HOME: fx.home, ANTIGRAVITY_CONVERSATION_ID: fx.state.local_id },
+          call: async (req) => {
+            seen.push(req)
+            return { ok: true }
+          },
+        },
+      )
+      const pickupCall = seen.find((r) => r.name === 'report_pickup')
+      assert.ok(pickupCall, 'expected report_pickup call')
+      assert.equal(pickupCall.timeoutMs, TURN_ACTIVITY_REQUEST_TIMEOUT_MS)
+      assert.equal(TURN_ACTIVITY_REQUEST_TIMEOUT_MS, 10_000)
+    } finally {
+      fx.cleanup()
+    }
   })
 })

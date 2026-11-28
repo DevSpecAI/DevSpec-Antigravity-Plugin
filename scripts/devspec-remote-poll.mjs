@@ -59,8 +59,10 @@ import { mcpToolsCall } from './mcp-call.mjs'
 import {
   explicitReplyMarkerPath,
   extractAntigravityTrailFromTranscript,
+  extractThrownTrailRefusal,
   isRemotePlumbingToolCall,
   isSessionReplyToolCall,
+  parseTrailPostOutcome,
   readOwnedLines,
   summarizeThinkingText,
   writeTurnMarker as writeTurnMarkerWithExtra,
@@ -127,6 +129,7 @@ import { noteUsageRefusalSent, usageRefusalArgument } from './usage-refusal.mjs'
 import {
   isNonCommandWorkSubject,
   sameWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
   wireWorkSubjectFromMarker,
@@ -1864,19 +1867,42 @@ export async function streamTurnTrailIfChanged({
   if (events.length === 0 || !markdown || signature === prevSignature) {
     return { posted: false, signature: prevSignature, events, markdown }
   }
-  await callMcp({
-    mcpUrl,
-    token,
-    name: 'post_session_message',
-    arguments: {
-      session_id: sessionId,
-      connection_id: connectionId,
-      phase: 'trail',
-      message: markdown,
-      trail_events: events,
-    },
-    timeoutMs: 10_000,
-  })
+  let res
+  try {
+    res = await callMcp({
+      mcpUrl,
+      token,
+      name: 'post_session_message',
+      arguments: {
+        session_id: sessionId,
+        connection_id: connectionId,
+        phase: 'trail',
+        message: markdown,
+        trail_events: events,
+      },
+      timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+    })
+  } catch (err) {
+    return {
+      posted: false,
+      reason: 'server_refused',
+      refusal: extractThrownTrailRefusal(err, [token]),
+      signature: prevSignature,
+      events,
+      markdown,
+    }
+  }
+  const outcome = parseTrailPostOutcome(res, [token])
+  if (!outcome.ok) {
+    return {
+      posted: false,
+      reason: outcome.reason,
+      refusal: outcome.refusal,
+      signature: prevSignature,
+      events,
+      markdown,
+    }
+  }
   return { posted: true, signature, events, markdown }
 }
 
@@ -2025,7 +2051,7 @@ async function main() {
           attempt_id: held.attempt_id,
           ...continuationIdentity(held),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(
@@ -2041,7 +2067,13 @@ async function main() {
     connectionId,
     // `mcpUrl` and `token` are read at call time: the loop below refreshes the token.
     callTool: ({ name, arguments: toolArguments }) =>
-      mcpToolsCall({ mcpUrl, token, name, arguments: toolArguments, timeoutMs: 10_000 }),
+      mcpToolsCall({
+        mcpUrl,
+        token,
+        name,
+        arguments: toolArguments,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+      }),
     readMarker: () => readTurnMarker(connectionId),
     clearMarker: () => clearTurnMarker(connectionId),
     readOwnedCount: (m) => readOwnedLines(connectionId, m, CONNECTIONS_DIR).length,
@@ -2146,7 +2178,7 @@ async function main() {
           interaction_pre_persistence_failure: true,
           ...continuationIdentity(event),
         },
-        timeoutMs: 10_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(

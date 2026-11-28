@@ -73,6 +73,7 @@ import { turnCompletionIdentities } from './turn-completion.mjs'
 import {
   isNonCommandWorkSubject,
   normalizeWorkSubject,
+  TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
   wireWorkSubjectFromMarker,
@@ -80,6 +81,8 @@ import {
 } from './work-subject.mjs'
 import {
   postToPerson,
+  redactCredentials,
+  refusalOf,
   speechSourceId,
   stageHandBack,
   telemetryModel,
@@ -173,6 +176,10 @@ export function trailStatePath(connectionId, dir = CONNECTIONS_DIR) {
   return path.join(dir, `${connectionId}.trail-state.json`)
 }
 
+export function trailRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
+  return path.join(dir, `${connectionId}.trail-refusal.json`)
+}
+
 export function writeTurnMarker(connectionId, extra = {}, dir = CONNECTIONS_DIR) {
   if (!connectionId) return null
   const existing = readTurnMarker(connectionId, dir)
@@ -188,6 +195,7 @@ export function writeTurnMarker(connectionId, extra = {}, dir = CONNECTIONS_DIR)
     if (!existing && !preserveExplicitReply) {
       fs.rmSync(path.join(dir, `${connectionId}.explicit-reply`), { force: true })
       fs.rmSync(trailStatePath(connectionId, dir), { force: true })
+      fs.rmSync(trailRefusalPath(connectionId, dir), { force: true })
     }
     fs.writeFileSync(turnMarkerPath(connectionId, dir), JSON.stringify(payload), {
       mode: 0o600,
@@ -3481,6 +3489,108 @@ export function extractAntigravityTrailFromTranscript(
   return { events, markdown, signature, replyPosted }
 }
 
+function asPlainRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+}
+
+function parseContentJson(content) {
+  if (!Array.isArray(content)) return null
+  const joined = content
+    .filter((item) => item && item.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text)
+    .join('\n')
+    .trim()
+  if (!joined) return null
+  try {
+    return asPlainRecord(JSON.parse(joined))
+  } catch {
+    return { error: joined }
+  }
+}
+
+/**
+ * Extract the full unmodified structured refusal payload from a thrown trail
+ * `post_session_message` error (e.g. `McpToolRefusalError`), redacting credentials
+ * only (requirement 4e32d1a5 — no field subsetting or silent slicing).
+ */
+export function extractThrownTrailRefusal(error, secrets = []) {
+  const details = asPlainRecord(error?.details)
+  if (details && Object.keys(details).length > 0) {
+    const preserved = { ...details }
+    if (typeof error?.code === 'string' && preserved.code === undefined) {
+      preserved.code = error.code
+    }
+    if (Number.isInteger(error?.status) && preserved.status === undefined) {
+      preserved.status = error.status
+    }
+    return redactCredentials(preserved, secrets)
+  }
+  return redactCredentials(refusalOf(error), secrets)
+}
+
+/**
+ * Classify a resolved `post_session_message` trail response so error envelopes
+ * and structured `skipped` / `rejected` deliveries are never marked as sent and
+ * their full structured refusal details are preserved (requirement 4e32d1a5).
+ */
+export function parseTrailPostOutcome(res, secrets = []) {
+  const envelope = asPlainRecord(res)
+  if (!envelope) return { ok: true }
+
+  const innerResult = asPlainRecord(envelope.result)
+  if (envelope.isError === true || innerResult?.isError === true) {
+    const structured =
+      asPlainRecord(envelope.structuredContent) ||
+      asPlainRecord(innerResult?.structuredContent) ||
+      asPlainRecord(envelope.details) ||
+      asPlainRecord(envelope.refusal) ||
+      parseContentJson(envelope.content) ||
+      parseContentJson(innerResult?.content) ||
+      { ...envelope }
+    return {
+      ok: false,
+      reason: 'server_refused',
+      refusal: redactCredentials({ ...structured }, secrets),
+    }
+  }
+
+  const delivery = asPlainRecord(envelope.delivery)
+  const deliveryStatus = typeof delivery?.status === 'string' ? delivery.status : null
+  if (deliveryStatus === 'skipped' || envelope.skipped === true || envelope.noop === true) {
+    return {
+      ok: false,
+      reason: 'delivery_skipped',
+      refusal: redactCredentials({ ...envelope }, secrets),
+    }
+  }
+  if (deliveryStatus === 'rejected' || envelope.error !== undefined) {
+    return {
+      ok: false,
+      reason: 'server_refused',
+      refusal: redactCredentials({ ...envelope }, secrets),
+    }
+  }
+  return { ok: true }
+}
+
+function recordTrailRefusalState(connectionId, connectionsDir, { startedAt, now, reason, refusal }) {
+  try {
+    ensurePrivateDir(connectionsDir)
+    fs.writeFileSync(
+      trailRefusalPath(connectionId, connectionsDir),
+      JSON.stringify({
+        startedAt,
+        at: now,
+        reason,
+        refusal,
+      }),
+      { mode: 0o600 },
+    )
+  } catch {
+    /* non-fatal */
+  }
+}
+
 /**
  * Stream a throttled mid-turn `phase: 'trail'` update from `PostToolUse` while
  * `.turn` is active and before `.explicit-reply` is set.
@@ -3602,14 +3712,35 @@ export async function streamTurnTrailIfChanged(
       : {}),
   }
 
-  const res = await call({
-    mcpUrl,
-    token,
-    name: 'post_session_message',
-    arguments: postArgs,
-  })
-  if (res?.isError === true || res?.result?.isError === true) {
-    return { streamed: false, reason: 'server_refused' }
+  const secrets = [token, state.connection_capability]
+  let res
+  try {
+    res = await call({
+      mcpUrl,
+      token,
+      name: 'post_session_message',
+      arguments: postArgs,
+      timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+    })
+  } catch (err) {
+    const refusal = extractThrownTrailRefusal(err, secrets)
+    recordTrailRefusalState(connectionId, connectionsDir, {
+      startedAt: marker.startedAt,
+      now,
+      reason: 'server_refused',
+      refusal,
+    })
+    return { streamed: false, reason: 'server_refused', refusal }
+  }
+  const outcome = parseTrailPostOutcome(res, secrets)
+  if (!outcome.ok) {
+    recordTrailRefusalState(connectionId, connectionsDir, {
+      startedAt: marker.startedAt,
+      now,
+      reason: outcome.reason,
+      refusal: outcome.refusal,
+    })
+    return { streamed: false, reason: outcome.reason, refusal: outcome.refusal }
   }
 
   try {
@@ -3624,6 +3755,7 @@ export async function streamTurnTrailIfChanged(
       }),
       { mode: 0o600 },
     )
+    fs.rmSync(trailRefusalPath(connectionId, connectionsDir), { force: true })
   } catch {
     /* non-fatal */
   }
@@ -4024,6 +4156,7 @@ export async function handleMirrorTurn(
               connectionCapability: state.connection_capability,
               name: 'report_pickup',
               arguments: args,
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             }),
         })
         if (admittedLocalTurn) {
@@ -4045,6 +4178,7 @@ export async function handleMirrorTurn(
             connection_id: connectionId,
             work_subject: { kind: 'terminal' },
           },
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         })
       } catch {
         /* non-fatal: live heartbeat below also reports busy + work_subject */
@@ -4318,6 +4452,7 @@ export async function handleMirrorTurn(
               connection_id: connectionId,
               work_subject: activeSubject,
             },
+            timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
           })
         } catch {
           /* non-fatal: live heartbeat below also reports busy + work_subject */
@@ -4721,6 +4856,7 @@ export async function handleMirrorTurn(
               token,
               name: 'report_complete',
               arguments: { connection_id: connectionId, ...identity, reason: 'turn_end' },
+              timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             })
           } catch {
             /* non-fatal — the poller's marker-driven backstop still runs */
