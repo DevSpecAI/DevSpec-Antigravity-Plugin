@@ -666,7 +666,6 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
     const subEvent = events.find((e) => e.kind === 'subagent')
     assert.ok(subEvent, 'single-subagent invoke_subagent emits kind:subagent')
     assert.equal(subEvent.role, 'Codebase Auditor')
-    assert.equal(subEvent.prompt, 'Verify all call sites of parseWorkSubjectArg.')
     assert.deepEqual(subEvent.children, [
       {
         key: 'Codebase Auditor:0',
@@ -674,7 +673,6 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         status: 'running',
         model: 'flash',
         summary: 'Verify all call sites of parseWorkSubjectArg.',
-        prompt: 'Verify all call sites of parseWorkSubjectArg.',
       },
     ])
     assert.match(markdown, /`invoke_subagent` — `Codebase Auditor`/)
@@ -691,7 +689,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
     assert.deepEqual(bg, { id: 'conv-sub-99', kind: 'subagent', label: 'Codebase Auditor' })
   })
 
-  it('visibly marks multi-paragraph subagent prompt previews with ellipsis and preserves full prompt (requirement 3c5147a7)', () => {
+  it('visibly marks multi-paragraph subagent prompt previews with ellipsis and preserves full prompt in work_trail markdown (requirement 3c5147a7)', () => {
     const multiParaPrompt = 'First short paragraph.\n\nSecond paragraph with full details and requirements.'
     const transcript = JSON.stringify({
       step_index: 1,
@@ -704,15 +702,14 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         },
       ],
     })
-    const { events } = extractAntigravityTrailFromTranscript(transcript, {
+    const { events, markdown } = extractAntigravityTrailFromTranscript(transcript, {
       sinceMs: Date.parse('2026-11-28T18:00:00.000Z'),
     })
     const subEvent = events.find((e) => e.kind === 'subagent')
     assert.ok(subEvent)
     assert.equal(subEvent.summary, 'First short paragraph.…')
     assert.equal(subEvent.children[0].summary, 'First short paragraph.…')
-    assert.equal(subEvent.prompt, multiParaPrompt)
-    assert.equal(subEvent.children[0].prompt, multiParaPrompt)
+    assert.ok(markdown.includes(multiParaPrompt), 'full redacted prompt is preserved in work_trail markdown')
   })
 
   it('preserves structured refusal details from streamTurnTrailIfChanged (requirement 4e32d1a5)', async () => {

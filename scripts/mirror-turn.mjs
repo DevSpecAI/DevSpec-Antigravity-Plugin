@@ -2788,14 +2788,15 @@ function unquoteTranscriptString(val) {
 }
 
 /**
- * Single-line collapsed preview ceiling for Activity rows (requirement 3c5147a7).
- * Logical justification: 140 chars fits one scannable collapsed line in the Agents
- * sidebar without wrapping, while the full redacted text (up to TRAIL_FIELD_MAX_CHARS
- * = 4000, matching DevSpecV2 MAX_DETAIL_CHARS) is always carried alongside on the
- * event/child (`text` for thinking, `prompt`/`detail` for subagents) so nothing is
- * silently lost.
+ * Collapsed summary ceiling for subagent TrailEvent rows (requirement 3c5147a7).
+ * Logical justification: matches DevSpecV2's `clampText(..., 400)` schema bound
+ * on `subagent.summary` and `subagent.children[].summary` in
+ * `packages/core/src/messages/trail-events.ts`. When a subagent prompt is longer
+ * or multi-paragraph, `summary` is visibly marked with `…` AND the full redacted
+ * prompt is written into `work_trail` markdown (stored by DevSpecV2 up to 100 KB
+ * and readable in Technical details) so nothing is silently lost.
  */
-export const SUBAGENT_PROMPT_PREVIEW_MAX_CHARS = 140
+export const SUBAGENT_PROMPT_PREVIEW_MAX_CHARS = 400
 
 export function summarizeThinkingText(text, maxLen = SUBAGENT_PROMPT_PREVIEW_MAX_CHARS) {
   if (typeof text !== 'string') return ''
@@ -3382,7 +3383,6 @@ export function extractAntigravityTrailFromTranscript(
               status: 'running',
               ...(model && model !== 'inherit' ? { model } : {}),
               summary: subSummary,
-              ...(subFullPrompt ? { prompt: subFullPrompt } : {}),
             }
           })
           const firstRole = children[0]?.agent || 'subagent'
@@ -3396,12 +3396,14 @@ export function extractAntigravityTrailFromTranscript(
             children,
             role: firstRole,
             action: summary,
-            ...(fullPrompt ? { prompt: fullPrompt } : {}),
             ...(occurredAt ? { occurredAt } : {}),
             step_index: step.step_index ?? null,
           })
           const rolesLabel = children.map((c) => c.agent).join(', ')
           bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
+          if (fullPrompt && fullPrompt !== summary) {
+            bullets.push(`  Prompt: ${fullPrompt}`)
+          }
           continue
         }
       }
