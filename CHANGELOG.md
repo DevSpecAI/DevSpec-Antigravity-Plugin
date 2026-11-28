@@ -2,7 +2,8 @@
 
 ## 0.29.12
 
-- **Activity updates and replies carry only structured steps.** Live Activity updates and your agent's replies no longer send DevSpec a text copy of the Activity list (`work_trail`, or a `message` on a live update): only the structured steps Activity is built from travel, so nothing is sent just to go unshown. A `work_trail` the agent writes itself is dropped before the reply goes out, and a reply too long for Antigravity's hook line now sheds its oldest steps and, if none fit, goes without them rather than falling back to text.
+- **Activity updates and replies carry only structured steps.** Live Activity updates and your agent's replies no longer send DevSpec a text copy of the Activity list (`work_trail`, or a `message` on a live update): only the structured steps Activity is built from travel, so nothing is sent just to go unshown. A `work_trail` the agent writes itself is dropped before the reply goes out.
+- **A reply too long for Antigravity's hook line no longer loses Activity steps.** Antigravity reads a hook's answer as one line of at most 64 KiB, so a reply with a long Activity list has to leave its oldest steps off. The plugin now first sends the turn's whole list to DevSpec as a live Activity update (a direct call that limit does not touch), then lets the reply carry the newest steps that fit; DevSpec merges the two, so every step arrives. If that update does not land, the reply still goes and the plugin writes one `[devspec-trail]` line saying how many steps DevSpec is missing and why, instead of dropping them unannounced. Replies that fit make no extra call.
 - Requires a DevSpec server that accepts Activity-only updates (a live update with no `message`).
 - Update the plugin and start a new `agy` session to pick this up.
 

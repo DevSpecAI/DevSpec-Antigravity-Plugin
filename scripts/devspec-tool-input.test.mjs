@@ -17,7 +17,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { prepareDevspecToolInput } from './devspec-tool-input.mjs'
+import {
+  HOOK_STDOUT_LIMIT_BYTES,
+  TRAIL_FLUSH_TIMEOUT_MS,
+  prepareDevspecToolInput,
+  runDevspecToolInput,
+  toProtoPreToolResult,
+} from './devspec-tool-input.mjs'
+import { trailRefusalPath, trailStatePath, writeTurnMarker } from './mirror-turn.mjs'
 import { serveMain } from './devspec-serve-request.mjs'
 import { runPostInvocation } from './post-invocation.mjs'
 import { runPreInvocation } from './pre-invocation.mjs'
@@ -546,5 +553,179 @@ describe('room-unread.mjs pre-post hold and injectSteps awareness', () => {
     } finally {
       fx.cleanup()
     }
+  })
+})
+
+describe('reply trail over the hook line: lossless forced Activity update', () => {
+  const STEP_COUNT = 40
+  const startedAt = Date.parse('2026-11-28T10:00:00.000Z')
+
+  // A reply-carrying fixture: a signed-in connection on a room turn, and a transcript
+  // whose steps total well past the 64 KiB hook line (each step alone fits).
+  function overflowFixture({ steps = STEP_COUNT, actionChars = 1_500 } = {}) {
+    const fx = makeFixture()
+    writeStateFile(
+      {
+        connection_id: CONN_ID,
+        session_id: SESS_ID,
+        project_id: PROJ_ID,
+        local_id: CONV_ID,
+        agent_name: 'Antigravity',
+        enabled: true,
+        token: 'dvs_test_trail_flush_tok',
+        mcp_url: 'https://api.devspec.ai/api/mcp',
+      },
+      fx.connDir,
+    )
+    writeTurnMarker(CONN_ID, { startedAt, remoteTurn: true, held: false }, fx.connDir)
+    const transcriptPath = path.join(fx.home, 'transcript.jsonl')
+    fs.writeFileSync(
+      transcriptPath,
+      Array.from({ length: steps }, (_, idx) =>
+        JSON.stringify({
+          step_index: idx + 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(startedAt + 1_000 * (idx + 1)).toISOString(),
+          tool_calls: [
+            {
+              name: 'default_api:read_file',
+              args: { Path: `/repo/file-${idx + 1}.ts`, toolAction: `Reading file ${idx + 1} `.padEnd(actionChars, 'r') },
+            },
+          ],
+        }),
+      ).join('\n') + '\n',
+    )
+    const raw = JSON.stringify({
+      conversationId: CONV_ID,
+      transcriptPath,
+      tool_name: 'call_mcp_tool',
+      tool_input: {
+        ServerName: 'devspec',
+        ToolName: 'post_session_message',
+        Arguments: { message: 'Done.', complete_turn: true },
+      },
+    })
+    return { fx, raw }
+  }
+
+  it('delivers every step in one forced trail update with no message before returning the reply, which keeps the newest steps that fit', async () => {
+    const { fx, raw } = overflowFixture()
+    try {
+      const calls = []
+      let flushSettled = false
+      const logged = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async (req) => {
+          calls.push(req)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          flushSettled = true
+          return { ok: true }
+        },
+        log: (line) => logged.push(line),
+      })
+
+      assert.equal(flushSettled, true, 'the hook waits for the update before answering')
+      assert.equal(calls.length, 1, 'exactly one forced update')
+      const flush = calls[0]
+      assert.equal(flush.name, 'post_session_message')
+      assert.equal(flush.timeoutMs, TRAIL_FLUSH_TIMEOUT_MS)
+      assert.equal(flush.arguments.phase, 'trail')
+      assert.equal(flush.arguments.connection_id, CONN_ID)
+      assert.equal(flush.arguments.session_id, SESS_ID)
+      assert.equal('message' in flush.arguments, false, 'the forced update carries no text copy')
+      assert.equal('work_trail' in flush.arguments, false)
+      assert.deepEqual(
+        flush.arguments.trail_events.map((e) => e.seq),
+        Array.from({ length: STEP_COUNT }, (_, idx) => idx + 1),
+        'the forced update carries ALL the steps',
+      )
+
+      const reply = out.overwrite.Arguments
+      assert.equal(reply.message, 'Done.')
+      assert.equal(reply.complete_turn, true)
+      assert.ok(reply.trail_events.length > 0 && reply.trail_events.length < STEP_COUNT)
+      assert.equal(reply.trail_events.at(-1).seq, STEP_COUNT, 'the reply keeps the newest steps')
+      assert.deepEqual(
+        reply.trail_events,
+        flush.arguments.trail_events.slice(STEP_COUNT - reply.trail_events.length),
+      )
+      const line = `${JSON.stringify(toProtoPreToolResult(out))}\n`
+      assert.ok(Buffer.byteLength(line, 'utf8') < HOOK_STDOUT_LIMIT_BYTES)
+      assert.deepEqual(logged, [], 'a delivered update needs no diagnostic')
+      const trailState = JSON.parse(fs.readFileSync(trailStatePath(CONN_ID, fx.connDir), 'utf8'))
+      assert.equal(trailState.eventCount, STEP_COUNT)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('makes no extra call when the reply trail fits the hook line', async () => {
+    const { fx, raw } = overflowFixture({ steps: 3, actionChars: 40 })
+    try {
+      const calls = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async (req) => {
+          calls.push(req)
+          return { ok: true }
+        },
+        log: () => assert.fail('nothing to report'),
+      })
+      assert.equal(calls.length, 0)
+      assert.equal(out.overwrite.Arguments.trail_events.length, 3)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('still returns the reply with the newest steps that fit and logs one diagnostic line when the forced update is refused', async () => {
+    const { fx, raw } = overflowFixture()
+    try {
+      const logged = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async () => {
+          const err = new Error('trail refused for this turn')
+          err.code = 'MCP_TOOL_REFUSAL'
+          err.details = { code: 'turn_not_open', message: 'trail refused for this turn' }
+          throw err
+        },
+        log: (line) => logged.push(line),
+      })
+
+      const reply = out.overwrite.Arguments
+      assert.equal(reply.message, 'Done.')
+      assert.ok(reply.trail_events.length > 0 && reply.trail_events.length < STEP_COUNT)
+      assert.equal(reply.trail_events.at(-1).seq, STEP_COUNT)
+
+      assert.equal(logged.length, 1)
+      assert.ok(logged[0].endsWith('\n') && logged[0].indexOf('\n') === logged[0].length - 1, 'one line')
+      assert.ok(logged[0].startsWith('[devspec-trail] '))
+      const diag = JSON.parse(logged[0].slice('[devspec-trail] '.length))
+      assert.equal(diag.reason, 'reply_trail_shed')
+      assert.equal(diag.shed, STEP_COUNT - reply.trail_events.length)
+      assert.equal(diag.of, STEP_COUNT)
+      assert.equal(diag.limit_bytes, HOOK_STDOUT_LIMIT_BYTES)
+      assert.equal(diag.flush, 'server_refused')
+      assert.equal(diag.refusal.code, 'turn_not_open')
+      assert.equal(logged[0].includes('dvs_test_trail_flush_tok'), false, 'the token never reaches the log')
+      assert.ok(fs.existsSync(trailRefusalPath(CONN_ID, fx.connDir)), 'the refusal is recorded like any trail refusal')
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('keeps the forced update inside the PreToolUse hook time limit in hooks.json', () => {
+    const hooks = JSON.parse(fs.readFileSync(new URL('../hooks.json', import.meta.url), 'utf8'))
+    const preToolHook = Object.values(hooks)
+      .flatMap((group) => group.PreToolUse ?? [])
+      .flatMap((entry) => entry.hooks ?? [entry])
+      .find((hook) => String(hook.command).includes('devspec-tool-input.mjs'))
+    assert.ok(preToolHook, 'the PreToolUse hook is registered')
+    assert.ok(TRAIL_FLUSH_TIMEOUT_MS < preToolHook.timeout * 1_000)
   })
 })

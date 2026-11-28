@@ -3493,10 +3493,14 @@ export function extractAntigravityTrailFromTranscript(
     }
   }
 
-  const signature = JSON.stringify(
+  return { events, signature: trailSignature(events), replyPosted }
+}
+
+/** What a trail update is compared by, so an unchanged trail is not posted twice. */
+function trailSignature(events) {
+  return JSON.stringify(
     events.map((e) => [e.seq, e.kind, e.name || e.text || e.role, e.args || e.title || e.action]),
   )
-  return { events, signature, replyPosted }
 }
 
 function asPlainRecord(value) {
@@ -3608,6 +3612,15 @@ function recordTrailRefusalState(connectionId, connectionsDir, { startedAt, now,
  * Keeps the room's Activity live without background-poller race conditions or
  * orphaned `"No response"` bubbles. The update carries only the structured
  * `trail_events` Activity is built from: no `message`, so no text copy of the list.
+ *
+ * `flush: true` is the reply's forced update (devspec-tool-input.mjs): PreToolUse
+ * sends the turn's whole list here, as a direct call with no hook-line limit, just
+ * before the reply it has had to trim to fit that line goes out. It skips only what
+ * a forced update must: the `.explicit-reply` check (that hook has just marked the
+ * reply it precedes), the unchanged-signature skip and the throttle. Every turn-kind
+ * gate still applies. `events` passes the already-extracted list, so the update
+ * carries exactly what the reply was trimmed from and the transcript is not read
+ * again. `timeoutMs` lets the hook keep the call inside its own time limit.
  */
 export async function streamTurnTrailIfChanged(
   state,
@@ -3617,13 +3630,16 @@ export async function streamTurnTrailIfChanged(
     now = Date.now(),
     minIntervalMs = 1500,
     home = os.homedir(),
+    flush = false,
+    events = null,
+    timeoutMs = TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   } = {},
 ) {
   if (!state?.connection_id) {
     return { streamed: false, reason: 'not_attached' }
   }
   const connectionId = state.connection_id
-  if (fs.existsSync(explicitReplyMarkerPath(connectionId, connectionsDir))) {
+  if (!flush && fs.existsSync(explicitReplyMarkerPath(connectionId, connectionsDir))) {
     return { streamed: false, reason: 'explicit_reply_already_sent' }
   }
   const marker = readTurnMarker(connectionId, connectionsDir)
@@ -3656,26 +3672,31 @@ export async function streamTurnTrailIfChanged(
       return { streamed: false, reason: 'background_continuation_turn' }
     }
   }
-  const tPath =
-    normalizeTranscriptPath(state.transcript_path) ||
-    inferAntigravityTranscriptPath(state.local_id)
-  if (!tPath || !fs.existsSync(tPath)) {
-    return { streamed: false, reason: 'no_transcript' }
-  }
+  let trail
+  if (Array.isArray(events)) {
+    trail = { events, signature: trailSignature(events), replyPosted: false }
+  } else {
+    const tPath =
+      normalizeTranscriptPath(state.transcript_path) ||
+      inferAntigravityTranscriptPath(state.local_id)
+    if (!tPath || !fs.existsSync(tPath)) {
+      return { streamed: false, reason: 'no_transcript' }
+    }
 
-  let rawTranscript = ''
-  try {
-    rawTranscript = fs.readFileSync(tPath, 'utf8')
-  } catch {
-    return { streamed: false, reason: 'transcript_read_error' }
-  }
+    let rawTranscript = ''
+    try {
+      rawTranscript = fs.readFileSync(tPath, 'utf8')
+    } catch {
+      return { streamed: false, reason: 'transcript_read_error' }
+    }
 
-  const trail = extractAntigravityTrailFromTranscript(rawTranscript, {
-    sinceMs: marker.startedAt,
-    excludedRanges: marker.excludedRanges ?? [],
-    stopAtReply: true,
-    transcriptPath: tPath,
-  })
+    trail = extractAntigravityTrailFromTranscript(rawTranscript, {
+      sinceMs: marker.startedAt,
+      excludedRanges: marker.excludedRanges ?? [],
+      stopAtReply: true,
+      transcriptPath: tPath,
+    })
+  }
   if (trail.replyPosted) {
     return { streamed: false, reason: 'reply_posted_in_transcript' }
   }
@@ -3690,7 +3711,7 @@ export async function streamTurnTrailIfChanged(
   } catch {
     prev = null
   }
-  if (prev && prev.startedAt === marker.startedAt) {
+  if (!flush && prev && prev.startedAt === marker.startedAt) {
     if (prev.signature === trail.signature) {
       return { streamed: false, reason: 'unchanged' }
     }
@@ -3729,7 +3750,7 @@ export async function streamTurnTrailIfChanged(
       token,
       name: 'post_session_message',
       arguments: postArgs,
-      timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+      timeoutMs,
     })
   } catch (err) {
     const refusal = extractThrownTrailRefusal(err, secrets)
