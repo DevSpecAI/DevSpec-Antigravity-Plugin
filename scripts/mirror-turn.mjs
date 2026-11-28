@@ -71,6 +71,7 @@ import { parseTurnFailure, turnFailureMessage } from './turn-failure.mjs'
 import { noteUsageRefusalSent, recordTurnOutcome, usageRefusalArgument, usageRefusedUntil } from './usage-refusal.mjs'
 import { turnCompletionIdentities } from './turn-completion.mjs'
 import {
+  formatKeepaliveRefusal,
   isNonCommandWorkSubject,
   isTurnMarkerActive,
   normalizeWorkSubject,
@@ -4126,9 +4127,13 @@ export async function handleMirrorTurn(
     if (fromAPerson && connectionId && sessionId && state.connection_capability) {
       const scope = localTurnScope(state, sessionId)
       if (scope) {
+        let localTurnRefusal = null
         admittedLocalTurn = await startLocalTurn({
           scope,
           previousAttemptId: state.local_turn?.attempt_id ?? null,
+          onRefusal: (refusal) => {
+            localTurnRefusal = refusal
+          },
           call: (args) =>
             call({
               mcpUrl,
@@ -4139,9 +4144,37 @@ export async function handleMirrorTurn(
               timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
             }),
         })
+        const localTurnRefusalFile = path.join(connectionsDir, `${connectionId}.local-turn-refusal.json`)
         if (admittedLocalTurn) {
           patchOwnState(connectionId, { local_turn: admittedLocalTurn }, connectionsDir)
           state.local_turn = admittedLocalTurn
+          try {
+            fs.rmSync(localTurnRefusalFile, { force: true })
+          } catch {
+            /* ignore */
+          }
+        } else if (localTurnRefusal) {
+          const serializedRefusal = formatKeepaliveRefusal(localTurnRefusal)
+          let persistedRefusal = localTurnRefusal
+          try {
+            persistedRefusal = JSON.parse(serializedRefusal)
+          } catch {
+            /* fallback to raw object */
+          }
+          try {
+            writePrivateJson(localTurnRefusalFile, {
+              recorded_at: new Date().toISOString(),
+              connection_id: connectionId,
+              refusal: persistedRefusal,
+            })
+          } catch {
+            /* non-fatal */
+          }
+          try {
+            process.stderr.write(`[devspec-local-turn] local prompt pickup refused: ${serializedRefusal}\n`)
+          } catch {
+            /* ignore */
+          }
         }
       }
     }

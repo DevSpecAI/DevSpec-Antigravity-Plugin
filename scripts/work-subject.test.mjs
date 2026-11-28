@@ -36,6 +36,7 @@ import {
   recordKeepaliveRefusal,
 } from './devspec-remote-poll.mjs'
 import { McpToolRefusalError } from './mcp-call.mjs'
+import { startLocalTurn } from './local-turn.mjs'
 import {
   clearTurnMarker,
   extractAntigravityTrailFromTranscript,
@@ -1042,6 +1043,104 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.equal(pickupCall.timeoutMs, TURN_ACTIVITY_REQUEST_TIMEOUT_MS)
       assert.equal(TURN_ACTIVITY_REQUEST_TIMEOUT_MS, 10_000)
     } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('preserves and surfaces the final predecessor_changed refusal when Antigravity local pickup retries exhaust (requirement 4e32d1a5)', async () => {
+    const scope = {
+      connection_id: CONN_ID,
+      expected_session_id: SESS_ID,
+      expected_attachment_id: ATTACH_ID,
+      expected_attached_at: '2026-11-28T17:00:00.000Z',
+    }
+    const ATTEMPT = '88888888-8888-4888-8888-888888888888'
+    const PREV_1 = '99999999-9999-4999-8999-999999999991'
+    const PREV_2 = '99999999-9999-4999-8999-999999999992'
+    const seen = []
+    let calls = 0
+    const res = await startLocalTurn({
+      scope,
+      attemptId: ATTEMPT,
+      onRefusal: (refusal) => seen.push(refusal),
+      call: async (args) => {
+        calls += 1
+        return {
+          connection_id: args.connection_id,
+          attempt_id: args.attempt_id,
+          expected_session_id: args.expected_session_id,
+          status: 'predecessor_changed',
+          previous_attempt_id: calls === 1 ? PREV_1 : PREV_2,
+          detail: `retry-${calls}`,
+        }
+      },
+    })
+    assert.equal(res, null)
+    assert.equal(calls, 2)
+    assert.deepEqual(seen, [
+      {
+        connection_id: CONN_ID,
+        attempt_id: ATTEMPT,
+        expected_session_id: SESS_ID,
+        status: 'predecessor_changed',
+        previous_attempt_id: PREV_2,
+        detail: 'retry-2',
+      },
+    ])
+
+    // End-to-end handleMirrorTurn persists and logs the final predecessor_changed receipt
+    const fx = makeEnvFixture({
+      sessionId: SESS_ID,
+      withCapability: true,
+    })
+    const stderrChunks = []
+    const origWrite = process.stderr.write
+    process.stderr.write = (chunk) => {
+      stderrChunks.push(String(chunk))
+      return true
+    }
+    try {
+      let pickupCount = 0
+      await handleMirrorTurn(
+        'user_prompt',
+        JSON.stringify({
+          conversation_id: fx.state.local_id,
+          prompt: 'hello with exhausted retry',
+        }),
+        {
+          connectionsDir: fx.connDir,
+          legacyPath: path.join(fx.home, '.devspec', 'remote-control.json'),
+          home: fx.home,
+          env: { HOME: fx.home, ANTIGRAVITY_CONVERSATION_ID: fx.state.local_id },
+          call: async (req) => {
+            if (req.name === 'report_pickup' && req.arguments?.local_turn === true) {
+              pickupCount += 1
+              return {
+                connection_id: req.arguments.connection_id,
+                attempt_id: req.arguments.attempt_id,
+                expected_session_id: req.arguments.expected_session_id,
+                status: 'predecessor_changed',
+                previous_attempt_id: pickupCount === 1 ? PREV_1 : PREV_2,
+                reason: 'concurrent_predecessor',
+              }
+            }
+            return { ok: true }
+          },
+        },
+      )
+      assert.equal(pickupCount, 2)
+      const refusalFile = path.join(fx.connDir, `${CONN_ID}.local-turn-refusal.json`)
+      assert.ok(fs.existsSync(refusalFile), 'exhausted local pickup refusal must be persisted')
+      const persisted = JSON.parse(fs.readFileSync(refusalFile, 'utf8'))
+      assert.equal(persisted.refusal.status, 'predecessor_changed')
+      assert.equal(persisted.refusal.previous_attempt_id, PREV_2)
+      assert.equal(persisted.refusal.reason, 'concurrent_predecessor')
+      const stderrText = stderrChunks.join('')
+      assert.ok(stderrText.includes('predecessor_changed'), 'stderr must surface predecessor_changed')
+      assert.ok(stderrText.includes(PREV_2), 'stderr must surface final previous_attempt_id')
+      assert.ok(!stderrText.includes('dvsc_test_cap'), 'credentials must never leak')
+    } finally {
+      process.stderr.write = origWrite
       fx.cleanup()
     }
   })
