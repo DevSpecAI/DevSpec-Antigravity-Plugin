@@ -3004,6 +3004,61 @@ function classifyDevspecDomainTool(toolName, args = {}, { titleById = null } = {
   }
 }
 
+function summarizeShellCommand(commandLine) {
+  const raw = String(commandLine || '').replace(/[\r\n\t]+/g, ' ').trim()
+  if (!raw) return ''
+  const tokens = raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []
+  const bareToken = (t) => String(t || '').replace(/^["']|["']$/g, '')
+  while (tokens[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens.shift()
+  const executable = bareToken(tokens.shift() || '').split('/').pop()
+  if (!executable || !/^[A-Za-z0-9_.+-]+$/.test(executable)) return 'command'
+
+  const lower = executable.toLowerCase()
+  const knownCommands = new Set([
+    'agent-browser',
+    'cargo',
+    'deno',
+    'docker',
+    'node',
+    'npx',
+    'pytest',
+    'python',
+    'python3',
+    'supabase',
+    'tsc',
+  ])
+  if (lower === 'npm' || lower === 'pnpm' || lower === 'yarn' || lower === 'bun') {
+    const selected = [lower]
+    const op = bareToken(tokens[0]).toLowerCase()
+    const allowedOps = new Set(['build', 'ci', 'exec', 'install', 'lint', 'run', 'start', 'test', 'typecheck'])
+    if (allowedOps.has(op)) {
+      selected.push(op)
+      const script = bareToken(tokens[1]).toLowerCase()
+      const conventionalScripts = new Set(['build', 'check', 'dev', 'lint', 'start', 'test', 'typecheck'])
+      if (op === 'run' && conventionalScripts.has(script)) selected.push(script)
+    }
+    return selected.join(' ')
+  }
+  if (lower === 'git') {
+    const op = bareToken(tokens[0]).toLowerCase()
+    const allowedGit = new Set(['branch', 'checkout', 'commit', 'diff', 'fetch', 'log', 'merge', 'pull', 'push', 'rebase', 'status', 'switch'])
+    return allowedGit.has(op) ? `git ${op}` : 'git'
+  }
+  if (lower === 'gh') {
+    const area = bareToken(tokens[0]).toLowerCase()
+    const sub = bareToken(tokens[1]).toLowerCase()
+    const allowedAreas = new Set(['pr', 'issue', 'run', 'release', 'workflow'])
+    const allowedSubs = new Set(['checks', 'close', 'comment', 'create', 'diff', 'edit', 'list', 'merge', 'ready', 'reopen', 'review', 'status', 'view', 'watch'])
+    if (allowedAreas.has(area)) {
+      return allowedSubs.has(sub) ? `gh ${area} ${sub}` : `gh ${area}`
+    }
+    return 'gh'
+  }
+  if (lower === 'curl' || lower === 'wget') return 'http request'
+  if (knownCommands.has(lower)) return lower
+  return 'command'
+}
+
 function normalizeCanonicalToolEvent(toolName, args = {}) {
   const bare = String(toolName || '').replace(/^default_api:/, '')
   if (bare === 'view_file' || bare === 'read_file' || bare === 'Read') {
@@ -3047,10 +3102,19 @@ function normalizeCanonicalToolEvent(toolName, args = {}) {
     }
   }
   if (bare === 'run_command' || bare === 'Bash') {
+    // Decision 0c496777: reserve raw tool arguments/operands for Dev; emit only a
+    // concise Activity summary (toolSummary/description or program + safe subcommand).
+    const explicitSummary = unquoteTranscriptString(args?.toolSummary || args?.description || '') || ''
+    if (explicitSummary) {
+      return {
+        canonicalName: 'bash',
+        argsText: clampTrailField(redactSecretsFromText(explicitSummary)),
+      }
+    }
     const cmdLine = unquoteTranscriptString(args?.CommandLine || args?.command || '') || ''
     return {
       canonicalName: 'bash',
-      argsText: redactSecretsFromText(cmdLine),
+      argsText: summarizeShellCommand(cmdLine),
     }
   }
   if (
@@ -3071,22 +3135,10 @@ function normalizeCanonicalToolEvent(toolName, args = {}) {
   }
   const { effectiveName, effectiveArgs } = unwrapMcpCallArgs(toolName, args)
   const cleanName = String(effectiveName || bare).replace(/^default_api:/, '')
-  let argsPreview = ''
-  try {
-    const keys = Object.keys(effectiveArgs || {}).filter(
-      (k) => k !== 'toolAction' && k !== 'toolSummary',
-    )
-    if (keys.length > 0) {
-      const shown = {}
-      for (const k of keys) shown[k] = effectiveArgs[k]
-      argsPreview = clampTrailField(redactSecretsFromText(JSON.stringify(shown)))
-    }
-  } catch {
-    argsPreview = ''
-  }
+  const summary = unquoteTranscriptString(effectiveArgs?.toolSummary || args?.toolSummary || '') || ''
   return {
     canonicalName: cleanName || 'tool',
-    argsText: argsPreview,
+    argsText: summary ? clampTrailField(redactSecretsFromText(summary)) : '',
   }
 }
 
