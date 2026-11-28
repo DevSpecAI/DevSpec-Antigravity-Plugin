@@ -61,6 +61,7 @@ import {
   extractAntigravityTrailFromTranscript,
   isRemotePlumbingToolCall,
   isSessionReplyToolCall,
+  readOwnedLines,
   summarizeThinkingText,
   writeTurnMarker as writeTurnMarkerWithExtra,
 } from './mirror-turn.mjs'
@@ -120,8 +121,16 @@ import {
 import { readSessionTitle, sessionTitleReadDue } from './session-title.mjs'
 import { readConnectionTelemetry } from './statusline.mjs'
 import { isEntryPoint } from './entry-point.mjs'
+import { localTurnToComplete } from './local-turn.mjs'
 import { commandPickupIdentity, turnCompletionIdentities } from './turn-completion.mjs'
 import { noteUsageRefusalSent, usageRefusalArgument } from './usage-refusal.mjs'
+import {
+  isNonCommandWorkSubject,
+  sameWorkSubject,
+  TURN_STALENESS_CUTOFF_MS,
+  turnProgressMarker,
+  workSubjectFromMarker,
+} from './work-subject.mjs'
 
 export const REMOTE_INGRESS_VERSION = 1
 export const DELEGATED_SCOPE_VERSION = 1
@@ -318,7 +327,10 @@ export function countUnconsumedCommands(connectionId, inboxOffset, dir = CONNECT
 const ATTENDED_CADENCE = { waitMs: 25_000, tier: 'attended', checkTier: 'responsive' }
 const IDLE_CADENCE = { waitMs: 30_000, tier: 'idle', checkTier: 'responsive' }
 const POLL_HTTP_GRACE_MS = 15_000
-const MAX_TURN_MS = 60 * 60 * 1000
+// 24-hour last-resort staleness cutoff aligned with DevSpecV2
+// `ACTIVITY_PROGRESS_STALENESS_HOURS = 24` (decision 6459a009; shared via
+// `TURN_STALENESS_CUTOFF_MS` with `mirror-turn.mjs`).
+export const MAX_TURN_MS = TURN_STALENESS_CUTOFF_MS
 
 function turnMarkerPath(connectionId, dir = CONNECTIONS_DIR) {
   return path.join(dir, `${connectionId}.turn`)
@@ -1126,16 +1138,39 @@ const ACTIVITY_VERB_TOOL = {
  * @param {{ startedAt: number, identities: object[], keepsAlive?: boolean, outlivedCommand?: boolean } | null} seen
  * @param {object | null} marker the ACTIVE marker, or null when no turn is running
  */
-export function planTurnActivity(seen, marker, { localTurn = null, sessionId = null } = {}) {
+export function planTurnActivity(
+  seen,
+  marker,
+  { localTurn = null, sessionId = null, ownedCount = 0 } = {},
+) {
   const sameTurn = Boolean(seen && marker && seen.startedAt === marker.startedAt)
   // The command the turn was given, when one started it; empty otherwise.
   const startedBy = commandPickupIdentity(marker?.commandTurns)
+  const localAttemptId = localTurnToComplete(localTurn || marker?.localTurn, sessionId)
+  const workSubject = workSubjectFromMarker(marker, { localTurn })
+  const nonCommandSubject =
+    !startedBy.command_turn_id && isNonCommandWorkSubject(workSubject) ? workSubject : null
+  const isNonCommandTurn = Boolean(!startedBy.command_turn_id && (localAttemptId || nonCommandSubject))
+  const progressMarker = marker ? turnProgressMarker(marker, { ownedCount, localTurn }) : null
+  const pickupIdentity = startedBy.command_turn_id
+    ? startedBy
+    : !localAttemptId && nonCommandSubject
+      ? { work_subject: nonCommandSubject }
+      : null
+  const keepsAlive = sameTurn
+    ? seen.nonCommandTurn
+      ? true
+      : seen.keepsAlive === true
+    : Boolean(startedBy.command_turn_id || localAttemptId || nonCommandSubject)
   const current = marker
     ? {
         startedAt: marker.startedAt,
         identities: turnCompletionIdentities({ marker, localTurn, sessionId }),
-        keepsAlive: sameTurn ? seen.keepsAlive === true : Boolean(startedBy.command_turn_id),
+        keepsAlive,
+        nonCommandTurn: sameTurn ? Boolean(seen.nonCommandTurn) : isNonCommandTurn,
         outlivedCommand: sameTurn && seen.outlivedCommand === true,
+        ...(localAttemptId ? { localAttemptId } : {}),
+        ...(workSubject ? { workSubject } : {}),
       }
     : null
   const ended = () => {
@@ -1151,8 +1186,20 @@ export function planTurnActivity(seen, marker, { localTurn = null, sessionId = n
   }
   const steps = []
   const begin = () => {
-    if (current.keepsAlive) steps.push({ verb: 'pickup', identity: startedBy })
+    if (pickupIdentity) {
+      steps.push({
+        verb: 'pickup',
+        identity: pickupIdentity,
+        nonCommand: isNonCommandTurn,
+      })
+    }
   }
+  const keepaliveStep = () => ({
+    verb: 'keepalive',
+    ...(current?.localAttemptId ? { attemptId: current.localAttemptId } : {}),
+    ...(workSubject ? { workSubject } : {}),
+    ...(progressMarker ? { progressMarker } : {}),
+  })
   if (seen && current && !sameTurn) {
     steps.push(ended())
     begin()
@@ -1160,7 +1207,7 @@ export function planTurnActivity(seen, marker, { localTurn = null, sessionId = n
     const verb = verbForTurnTransition(Boolean(seen), Boolean(current))
     if (verb === 'complete') steps.push(ended())
     else if (verb === 'pickup') begin()
-    else if (verb) steps.push({ verb })
+    else if (verb === 'keepalive') steps.push(keepaliveStep())
   }
   return { steps, seen: current }
 }
@@ -1175,16 +1222,13 @@ export function planTurnActivity(seen, marker, { localTurn = null, sessionId = n
  * these (interactionActivityPlan): a keepalive renews the continuation and the other
  * two are not sent.
  *
- * Every pickup sent here names the command it starts (`command_turn_id` and
- * `command_message_id`, items cf356677 and 71ce988c), once: a pickup that names
- * nothing starts whichever command is newest and waiting, which can be one the agent
- * has not been given. Only the work such a pickup started is kept alive from here
- * (`keepsAlive`). A turn can outlive its command when the command's own answer closed
- * it and the agent kept working, seen two ways: the server refuses a keepalive because
- * nothing is working, or the marker is cleared here for that reason and written again
- * by the next tool call for the same command. Either way nothing is picked up again
- * and no further keepalive is sent for that turn; it is marked `outlivedCommand`, so
- * its end also closes activity no command started (planTurnActivity).
+ * Every pickup sent here is strictly scoped:
+ * - Room commands carry `{ command_turn_id, command_message_id }` (never `work_subject`),
+ *   sparing any commands waiting behind them (items cf356677 and 71ce988c).
+ * - Non-command wakes (`server_notice`, `system_notice`, `check_job`, `automation_run`,
+ *   or unattached `terminal`) carry `{ work_subject }`, which opens a source-less working
+ *   attempt without touching any queued room command (decision 6459a009, item 2145bd84).
+ * - An unnamed `report_pickup({ connection_id })` is NEVER sent.
  *
  * @param {object} deps
  * @param {(request: { name: string, arguments: object }) => Promise<unknown>} deps.callTool
@@ -1196,6 +1240,7 @@ export function createTurnActivityReporter({
   callTool,
   readMarker,
   clearMarker,
+  readOwnedCount = () => 0,
   getContinuation = () => null,
   keepaliveContinuation = async () => {},
   log = (line) => process.stderr.write(line),
@@ -1208,8 +1253,9 @@ export function createTurnActivityReporter({
   const commandKey = (identity) =>
     identity?.command_turn_id ? `${identity.command_turn_id}:${identity.command_message_id}` : null
 
-  function notePickup() {
-    if (seen) pickedUp = seen.identities.map(commandKey).filter(Boolean)
+  function notePickup(identity) {
+    if (!seen || !identity?.command_turn_id) return
+    pickedUp = seen.identities.map(commandKey).filter(Boolean)
   }
 
   /** The turn goes on after its command was closed: nothing of its own is kept alive any more. */
@@ -1226,6 +1272,8 @@ export function createTurnActivityReporter({
       hasPostReplyToolActivity(currentMarker, now()) ||
       currentMarker?.held === true ||
       currentMarker?.checkJobWake === true ||
+      Boolean(currentMarker?.automationRunId) ||
+      isNonCommandWorkSubject(workSubjectFromMarker(currentMarker)) ||
       (Array.isArray(currentMarker?.noticeIds) && currentMarker.noticeIds.length > 0) ||
       (Array.isArray(currentMarker?.recordNoticeIds) && currentMarker.recordNoticeIds.length > 0) ||
       (typeof currentMarker?.startedAt === 'number' && now() - currentMarker.startedAt <= 60_000)
@@ -1234,6 +1282,9 @@ export function createTurnActivityReporter({
 
   async function send(verb, identity = {}) {
     const name = ACTIVITY_VERB_TOOL[verb]
+    if (verb === 'pickup' && !identity.command_turn_id && !identity.work_subject) {
+      return
+    }
     try {
       await callTool({
         name,
@@ -1243,10 +1294,16 @@ export function createTurnActivityReporter({
           ...(verb === 'complete' ? { reason: 'turn_marker_cleared' } : {}),
         },
       })
-      if (verb === 'pickup') notePickup()
+      if (verb === 'pickup') notePickup(identity)
     } catch (e) {
       log(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
       if (!isNoWorkingAttemptRefusal(e)) return
+      if (verb === 'keepalive' && seen?.nonCommandTurn) {
+        // Non-command turns keep `keepsAlive` cleanly without clearing `.turn` on
+        // transient "No working attempt" refusals (decision 6459a009, item 2145bd84).
+        log('devspec-remote-poll: non-command keepalive found no working attempt — keeping turn marker intact\n')
+        return
+      }
       if (verb === 'keepalive' && turnStillRunning()) {
         // The agent is still working, the command it was given is not. Nothing is
         // picked up again: a pickup naming no command could start one that is waiting.
@@ -1262,7 +1319,8 @@ export function createTurnActivityReporter({
 
   return {
     async observe(marker, context = {}) {
-      const plan = planTurnActivity(seen, marker, context)
+      const ownedCount = marker ? readOwnedCount(marker) : 0
+      const plan = planTurnActivity(seen, marker, { ...context, ownedCount })
       seen = plan.seen
       for (const step of plan.steps) {
         const exact = interactionActivityPlan({ verb: step.verb, continuation: getContinuation() })
@@ -1275,10 +1333,16 @@ export function createTurnActivityReporter({
           for (const identity of step.identities) await send('complete', identity)
         } else if (step.verb === 'pickup') {
           // The same command again: its answer closed it, and its turn was written anew.
-          if (pickedUp.includes(commandKey(step.identity))) outliveCommand()
+          const key = commandKey(step.identity)
+          if (key && pickedUp.includes(key)) outliveCommand()
           else await send('pickup', step.identity)
         } else if (seen?.keepsAlive) {
-          await send(step.verb)
+          const keepaliveArgs = {
+            ...(step.attemptId ? { attempt_id: step.attemptId } : {}),
+            ...(step.workSubject ? { work_subject: step.workSubject } : {}),
+            ...(step.progressMarker ? { progress_marker: step.progressMarker } : {}),
+          }
+          await send(step.verb, keepaliveArgs)
         }
       }
     },
@@ -1341,6 +1405,8 @@ export function buildPollConnectionArguments({
   cursorV2 = null,
   dispatchCursor = null,
   busy = null,
+  workSubject = undefined,
+  progressMarker = null,
   checkTier = null,
   catchUp = false,
   agentStats = null,
@@ -1356,6 +1422,8 @@ export function buildPollConnectionArguments({
     ...(cursor ? { cursor } : {}),
     ...(dispatchCursor ? { dispatch_cursor: dispatchCursor } : {}),
     ...(busy !== null && busy !== undefined ? { busy } : {}),
+    ...(workSubject !== undefined ? { work_subject: workSubject } : {}),
+    ...(progressMarker ? { progress_marker: progressMarker } : {}),
     ...(checkTier ? { check_tier: checkTier } : {}),
     ...(catchUp ? { catch_up: true } : {}),
     ...(agentStats ? { agent_stats: agentStats } : {}),
@@ -1866,12 +1934,22 @@ async function main() {
     status,
     checkTier = null,
     busy = null,
+    workSubject = undefined,
+    progressMarker = null,
     endReason = null,
     agentStats = undefined,
   }) {
     const telemetry = agentStats !== undefined ? agentStats : readConnectionTelemetry(connectionId)
     // A usage refusal rides every live status update while it stands (usage-refusal.mjs).
     const usageRefusal = status === 'live' ? usageRefusalArgument(connectionId, { dir: CONNECTIONS_DIR }) : {}
+    // Never pass `work_subject` or `progress_marker` on `status: 'offline'` (server refuses it).
+    const liveWorkArgs =
+      status === 'live'
+        ? {
+            ...(workSubject !== undefined ? { work_subject: workSubject } : {}),
+            ...(progressMarker ? { progress_marker: progressMarker } : {}),
+          }
+        : {}
     const result = await mcpToolsCall({
       mcpUrl,
       token,
@@ -1882,6 +1960,7 @@ async function main() {
         status,
         ...(checkTier ? { check_tier: checkTier } : {}),
         ...(busy !== null ? { busy } : {}),
+        ...liveWorkArgs,
         ...(status === 'offline' && endReason ? { end_reason: endReason } : {}),
         ...(telemetry ? { agent_stats: telemetry } : {}),
         ...usageRefusal,
@@ -1954,6 +2033,7 @@ async function main() {
       mcpToolsCall({ mcpUrl, token, name, arguments: toolArguments, timeoutMs: 10_000 }),
     readMarker: () => readTurnMarker(connectionId),
     clearMarker: () => clearTurnMarker(connectionId),
+    readOwnedCount: (m) => readOwnedLines(connectionId, m, CONNECTIONS_DIR).length,
     getContinuation: () => interactionContinuation,
     keepaliveContinuation: keepaliveInteractionContinuation,
   })
@@ -2272,7 +2352,14 @@ async function main() {
     return { lane: true, delivered }
   }
 
-  async function pollOnce({ waitMs, busy, checkTier, catchUp = false }) {
+  async function pollOnce({
+    waitMs,
+    busy,
+    workSubject = undefined,
+    progressMarker = null,
+    checkTier,
+    catchUp = false,
+  }) {
     const listenerState = readState(connectionId)
     const listenerArmed = readListenerArmed(connectionId, listenerState)
     const unreadCommands = countUnconsumedCommands(
@@ -2326,6 +2413,8 @@ async function main() {
         ...pollCursorArguments({ liveCursorV2, legacyCursor, catchUpCursor, needsSeed: catchUp }),
         ...(dispatchCursor ? { dispatch_cursor: dispatchCursor } : {}),
         ...(busy !== null && busy !== undefined ? { busy } : {}),
+        ...(workSubject !== undefined ? { work_subject: workSubject } : {}),
+        ...(progressMarker ? { progress_marker: progressMarker } : {}),
         ...(checkTier ? { check_tier: checkTier } : {}),
         ...(catchUp ? { catch_up: true } : {}),
         ...(listenerArmed !== null ? { listener_armed: listenerArmed } : {}),
@@ -2638,7 +2727,13 @@ async function main() {
         dispatchesStartTurn(persisted.appendedByType) &&
         shouldAssertTurnOnPollerInboxWrite(connectionId, readState(connectionId))
       ) {
-        writeTurnMarker(connectionId, { remoteTurn: true, otherWake: true })
+        const autoDispatch = (Array.isArray(res.dispatches) ? res.dispatches : []).find(
+          (d) => d?.kind === 'automation_run',
+        )
+        const autoWake = autoDispatch
+          ? turnWakeFromEntry({ type: 'automation_run', dispatch: autoDispatch })
+          : { otherWake: true }
+        writeTurnMarker(connectionId, { remoteTurn: true, ...autoWake })
       }
     }
     return { ok: true, delivered: persisted.appended > 0 }
@@ -2700,6 +2795,7 @@ async function main() {
   let consecutiveErrors = 0
   let consecutiveRecoverableEnds = 0
   let lastLocalTurnKey = null
+  let lastWorkSubjectSent = null
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
@@ -2710,7 +2806,12 @@ async function main() {
           if (s && s.enabled === false) return true
           if (ownerAnchor && !ownerAlive(ownerAnchor)) return true
           const m = readTurnMarker(connectionId)
-          if (isTurnMarkerActive(m) !== (lastBusySent === true)) return true
+          const activeNow = isTurnMarkerActive(m)
+          if (activeNow !== (lastBusySent === true)) return true
+          if (activeNow) {
+            const subjectNow = workSubjectFromMarker(m, { localTurn: s?.local_turn ?? null })
+            if (!sameWorkSubject(subjectNow, lastWorkSubjectSent)) return true
+          }
           const localTurnKey = s?.local_turn ? JSON.stringify(s.local_turn) : null
           if (localTurnKey !== lastLocalTurnKey) return true
           const nextCont = activeContinuation(s?.interaction_continuation, {
@@ -2770,9 +2871,24 @@ async function main() {
 
     const marker = readTurnMarker(connectionId)
     const turnActive = isTurnMarkerActive(marker)
+    const currentWorkSubject = turnActive
+      ? workSubjectFromMarker(marker, { localTurn: liveState?.local_turn ?? null })
+      : null
+    const currentProgressMarker = turnActive
+      ? turnProgressMarker(marker, {
+          ownedCount: readOwnedLines(connectionId, marker, CONNECTIONS_DIR).length,
+          localTurn: liveState?.local_turn ?? null,
+        })
+      : null
     let busyArg = null
-    if (turnActive) busyArg = true
-    else if (lastBusySent === true) busyArg = false
+    let workSubjectArg = undefined
+    if (turnActive) {
+      busyArg = true
+      if (currentWorkSubject) workSubjectArg = currentWorkSubject
+    } else if (lastBusySent === true) {
+      busyArg = false
+      workSubjectArg = null
+    }
 
     await turnActivity.observe(turnActive ? marker : null, {
       localTurn: liveState?.local_turn ?? null,
@@ -2798,6 +2914,8 @@ async function main() {
       res = await pollOnce({
         waitMs: poll.waitMs,
         busy: busyArg,
+        workSubject: workSubjectArg,
+        progressMarker: currentProgressMarker,
         checkTier: tier.checkTier,
         catchUp: needsSeed,
       })
@@ -2807,6 +2925,7 @@ async function main() {
         consecutiveErrors = 0
       }
       if (busyArg !== null) lastBusySent = busyArg
+      if (workSubjectArg !== undefined) lastWorkSubjectSent = workSubjectArg
     } catch (e) {
       if (e?.code === 'owner_gone') {
         process.stderr.write(`devspec-remote-poll: owner process gone during poll — stopping\n`)

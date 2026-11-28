@@ -71,6 +71,13 @@ import { parseTurnFailure, turnFailureMessage } from './turn-failure.mjs'
 import { noteUsageRefusalSent, recordTurnOutcome, usageRefusalArgument, usageRefusedUntil } from './usage-refusal.mjs'
 import { turnCompletionIdentities } from './turn-completion.mjs'
 import {
+  isNonCommandWorkSubject,
+  normalizeWorkSubject,
+  TURN_STALENESS_CUTOFF_MS,
+  turnProgressMarker,
+  workSubjectFromMarker,
+} from './work-subject.mjs'
+import {
   postToPerson,
   speechSourceId,
   stageHandBack,
@@ -130,7 +137,10 @@ export function turnMarkerPath(connectionId, dir = CONNECTIONS_DIR) {
   return path.join(dir, `${connectionId}.turn`)
 }
 
-export const NO_SIGN_OF_LIFE_MS = 60 * 60 * 1000
+// 24-hour last-resort staleness cutoff aligned with DevSpecV2
+// `ACTIVITY_PROGRESS_STALENESS_HOURS = 24` (decision 6459a009; shared via
+// `TURN_STALENESS_CUTOFF_MS` with `devspec-remote-poll.mjs`).
+export const NO_SIGN_OF_LIFE_MS = TURN_STALENESS_CUTOFF_MS
 const DEFAULT_MAX_TURN_MS = NO_SIGN_OF_LIFE_MS
 
 export function readTurnMarker(connectionId, dir = CONNECTIONS_DIR) {
@@ -187,16 +197,26 @@ export function writeTurnMarker(connectionId, extra = {}, dir = CONNECTIONS_DIR)
   return payload
 }
 
+function nextActivitySeq(marker) {
+  return (
+    (typeof marker?.activitySeq === 'number' && Number.isFinite(marker.activitySeq)
+      ? marker.activitySeq
+      : 0) + 1
+  )
+}
+
 function snapshotHeldParent(marker, { connectionId = null, dir = CONNECTIONS_DIR } = {}) {
   if (!marker) return null
   if (marker.heldParent && typeof marker.heldParent === 'object') return marker.heldParent
   const ownedIds = connectionId ? readOwnedIds(connectionId, marker, dir) : []
+  const workSubject = workSubjectFromMarker(marker)
   return {
     remoteTurn: Boolean(marker.remoteTurn),
     localPromptMirrored: Boolean(marker.localPromptMirrored),
     localTurn: marker.localTurn || null,
     otherWake: Boolean(marker.otherWake),
     backgroundContinuation: Boolean(marker.backgroundContinuation),
+    ...(workSubject ? { workSubject } : {}),
     ...(ownedIds.length > 0 ? { ownedIds } : {}),
   }
 }
@@ -249,7 +269,11 @@ export function recordPauseActivity(connectionId, dir = CONNECTIONS_DIR, now = D
       : 0
   writeTurnMarker(
     connectionId,
-    { lastPauseActivityAt: Math.max(prev, now), preserveExplicitReply: true },
+    {
+      lastPauseActivityAt: Math.max(prev, now),
+      activitySeq: nextActivitySeq(existing),
+      preserveExplicitReply: true,
+    },
     dir,
   )
   return true
@@ -639,6 +663,8 @@ export function restoreHeldParentIfResumed(
       localTurn: parent.localTurn || null,
       otherWake: Boolean(parent.otherWake),
       backgroundContinuation: true,
+      workSubject: normalizeWorkSubject(parent.workSubject),
+      activitySeq: nextActivitySeq(marker),
       noticeIds: [],
       recordNoticeIds: [],
       checkJobWake: false,
@@ -1159,6 +1185,7 @@ export function recordTurnWake(connectionId, entry, dir = CONNECTIONS_DIR, now =
           typeof existing.lastPauseActivityAt === 'number' ? existing.lastPauseActivityAt : 0,
           now,
         ),
+        activitySeq: nextActivitySeq(existing),
         preserveExplicitReply: true,
       },
       dir,
@@ -1176,6 +1203,8 @@ export function recordTurnWake(connectionId, entry, dir = CONNECTIONS_DIR, now =
           localTurn: null,
           otherWake: false,
           backgroundContinuation: false,
+          workSubject: normalizeWorkSubject(wake?.workSubject),
+          activitySeq: nextActivitySeq(existing),
           noticeIds: wake?.noticeIds ?? [],
           recordNoticeIds: wake?.recordNoticeIds ?? [],
           checkJobWake: Boolean(wake?.checkJobWake),
@@ -1203,13 +1232,22 @@ export function recordTurnWake(connectionId, entry, dir = CONNECTIONS_DIR, now =
         heldParent: null,
         remoteTurn: true,
         ...mergeTurnWake(existing, wake),
+        activitySeq: nextActivitySeq(existing),
         preserveExplicitReply: true,
       },
       dir,
     )
   }
   const remote = existing && nonCommandWake ? {} : { remoteTurn: true }
-  return writeTurnMarker(connectionId, { ...remote, ...mergeTurnWake(existing, wake) }, dir)
+  return writeTurnMarker(
+    connectionId,
+    {
+      ...remote,
+      ...mergeTurnWake(existing, wake),
+      ...(existing ? { activitySeq: nextActivitySeq(existing) } : {}),
+    },
+    dir,
+  )
 }
 
 /**
@@ -1418,6 +1456,18 @@ export function recordOwnedLaunch(
     fs.appendFileSync(ownedWorkPath(connectionId, dir), `${JSON.stringify(line)}\n`, {
       mode: 0o600,
     })
+    writeTurnMarker(
+      connectionId,
+      {
+        lastOwnedAt: Math.max(
+          typeof marker.lastOwnedAt === 'number' ? marker.lastOwnedAt : 0,
+          now,
+        ),
+        activitySeq: nextActivitySeq(marker),
+        preserveExplicitReply: true,
+      },
+      dir,
+    )
     return true
   } catch {
     return false
@@ -1439,6 +1489,18 @@ export function recordOwnedEnd(
       ownedWorkPath(connectionId, dir),
       `${JSON.stringify({ id, turn: marker.startedAt, ended: new Date(now).toISOString(), status })}\n`,
       { mode: 0o600 },
+    )
+    writeTurnMarker(
+      connectionId,
+      {
+        lastOwnedAt: Math.max(
+          typeof marker.lastOwnedAt === 'number' ? marker.lastOwnedAt : 0,
+          now,
+        ),
+        activitySeq: nextActivitySeq(marker),
+        preserveExplicitReply: true,
+      },
+      dir,
     )
     return true
   } catch {
@@ -1901,8 +1963,10 @@ export function launchedAntigravityBackgroundWork(toolName, toolInput, toolRespo
           ? resp.raw
           : JSON.stringify(resp)
     const convMatch = outText.match(/"conversationId"\s*:\s*"([^"]+)"/)
-    const id = convMatch ? convMatch[1] : subagents[0]?.Role || 'subagent'
-    const label = subagents.map((s) => s?.Role).filter(Boolean).join(', ') || 'subagent'
+    const singleRole = unquoteTranscriptString(input.Role || input.TypeName || '') || ''
+    const id = convMatch ? convMatch[1] : subagents[0]?.Role || singleRole || 'subagent'
+    const label =
+      subagents.map((s) => s?.Role).filter(Boolean).join(', ') || singleRole || 'subagent'
     return { id, kind: 'subagent', label }
   }
 
@@ -2693,6 +2757,7 @@ export function inferTurnContextFromTranscript(transcriptPath) {
         remoteTurn: false,
         localPromptMirrored: true,
         otherWake: true,
+        workSubject: { kind: 'terminal' },
         ...(sawBgNotification ? { backgroundContinuation: true } : {}),
       }
     }
@@ -2937,26 +3002,44 @@ function classifyDevspecDomainTool(toolName, args = {}, { titleById = null } = {
 
 function normalizeCanonicalToolEvent(toolName, args = {}) {
   const bare = String(toolName || '').replace(/^default_api:/, '')
-  if (bare === 'view_file') {
-    const filePath = unquoteTranscriptString(args?.AbsolutePath || '')
-    const start = args?.StartLine
-    const end = args?.EndLine
+  if (bare === 'view_file' || bare === 'read_file' || bare === 'Read') {
+    const filePath = unquoteTranscriptString(
+      args?.Path || args?.AbsolutePath || args?.file_path || args?.path || '',
+    )
+    const start = args?.StartLine ?? args?.start_line
+    const end = args?.EndLine ?? args?.end_line
     const range = start || end ? `:${start || 1}-${end || ''}` : ''
     return {
       canonicalName: 'read',
       argsText: filePath ? `${filePath}${range}` : '',
     }
   }
-  if (bare === 'replace_file_content' || bare === 'multi_replace_file_content') {
+  if (bare === 'list_dir' || bare === 'view_file_outline' || bare === 'view_code_item') {
+    const targetPath = unquoteTranscriptString(
+      args?.DirectoryPath || args?.Path || args?.AbsolutePath || args?.File || '',
+    )
     return {
-      canonicalName: 'edit',
-      argsText: unquoteTranscriptString(args?.TargetFile || '') || '',
+      canonicalName: 'read',
+      argsText: targetPath || '',
     }
   }
-  if (bare === 'write_to_file') {
+  if (
+    bare === 'edit_file' ||
+    bare === 'Edit' ||
+    bare === 'replace_file_content' ||
+    bare === 'multi_replace_file_content'
+  ) {
+    return {
+      canonicalName: 'edit',
+      argsText:
+        unquoteTranscriptString(args?.Path || args?.TargetFile || args?.file_path || args?.path || '') || '',
+    }
+  }
+  if (bare === 'write_file' || bare === 'write_to_file' || bare === 'Write') {
     return {
       canonicalName: 'write',
-      argsText: unquoteTranscriptString(args?.TargetFile || '') || '',
+      argsText:
+        unquoteTranscriptString(args?.Path || args?.TargetFile || args?.file_path || args?.path || '') || '',
     }
   }
   if (bare === 'run_command' || bare === 'Bash') {
@@ -2966,9 +3049,17 @@ function normalizeCanonicalToolEvent(toolName, args = {}) {
       argsText: redactSecretsFromText(cmdLine),
     }
   }
-  if (bare === 'grep_search' || bare === 'find_by_name' || bare === 'search_web') {
+  if (
+    bare === 'grep_search' ||
+    bare === 'find_by_name' ||
+    bare === 'search_web' ||
+    bare === 'Grep' ||
+    bare === 'Glob'
+  ) {
     const q =
-      unquoteTranscriptString(args?.Query || args?.Pattern || args?.query || args?.SearchPath || '') || ''
+      unquoteTranscriptString(
+        args?.Query || args?.Pattern || args?.query || args?.pattern || args?.SearchPath || '',
+      ) || ''
     return {
       canonicalName: 'search',
       argsText: q,
@@ -3214,52 +3305,75 @@ export function extractAntigravityTrailFromTranscript(
     }
 
     for (const { toolName, args } of visibleToolCalls) {
-      let subagentsList = args?.Subagents
-      if (typeof subagentsList === 'string') {
-        try {
-          subagentsList = JSON.parse(unquoteTranscriptString(subagentsList))
-        } catch {
-          subagentsList = null
-        }
-      }
-      if (
-        (toolName === 'invoke_subagent' || toolName === 'default_api:invoke_subagent') &&
-        Array.isArray(subagentsList)
-      ) {
-        const rawAction = unquoteTranscriptString(args?.toolAction)
-        const rawSummary = unquoteTranscriptString(args?.toolSummary)
-        const summary =
-          (typeof rawAction === 'string' && rawAction.trim()) ||
-          (typeof rawSummary === 'string' && rawSummary.trim()) ||
-          'Delegated subagent work'
-        const children = subagentsList.map((sub, idx) => {
-          const role = unquoteTranscriptString(sub?.Role || sub?.TypeName) || 'subagent'
-          const model = unquoteTranscriptString(sub?.Model) || undefined
-          return {
-            key: `${role}:${idx}`,
-            agent: role,
-            status: 'running',
-            ...(model && model !== 'inherit' ? { model } : {}),
-            summary,
+      if (toolName === 'invoke_subagent' || toolName === 'default_api:invoke_subagent') {
+        let subagentsList = args?.Subagents
+        if (typeof subagentsList === 'string') {
+          try {
+            subagentsList = JSON.parse(unquoteTranscriptString(subagentsList))
+          } catch {
+            subagentsList = null
           }
-        })
-        const firstRole = children[0]?.agent || 'subagent'
-        seq++
-        events.push({
-          seq,
-          kind: 'subagent',
-          name: 'invoke_subagent',
-          status: 'ok',
-          summary,
-          children,
-          role: firstRole,
-          action: summary,
-          ...(occurredAt ? { occurredAt } : {}),
-          step_index: step.step_index ?? null,
-        })
-        const rolesLabel = children.map((c) => c.agent).join(', ')
-        bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
-        continue
+        }
+        const effectiveSubagents =
+          Array.isArray(subagentsList) && subagentsList.length > 0
+            ? subagentsList
+            : args && typeof args === 'object' && (args.Role || args.TypeName || args.Prompt)
+              ? [
+                  {
+                    Role: args.Role,
+                    TypeName: args.TypeName,
+                    Model: args.Model,
+                    Prompt: args.Prompt,
+                  },
+                ]
+              : null
+        if (effectiveSubagents) {
+          const rawAction = unquoteTranscriptString(args?.toolAction)
+          const rawSummary = unquoteTranscriptString(args?.toolSummary)
+          const rawPrompt = unquoteTranscriptString(args?.Prompt ?? effectiveSubagents[0]?.Prompt)
+          const promptSummary =
+            typeof rawPrompt === 'string' && rawPrompt.trim()
+              ? summarizeThinkingText(redactSecretsFromText(rawPrompt), 140)
+              : ''
+          const summary =
+            (typeof rawAction === 'string' && rawAction.trim()) ||
+            (typeof rawSummary === 'string' && rawSummary.trim()) ||
+            promptSummary ||
+            'Delegated subagent work'
+          const children = effectiveSubagents.map((sub, idx) => {
+            const role = unquoteTranscriptString(sub?.Role || sub?.TypeName) || 'subagent'
+            const model = unquoteTranscriptString(sub?.Model) || undefined
+            const subPromptRaw = unquoteTranscriptString(sub?.Prompt)
+            const subSummary =
+              (typeof subPromptRaw === 'string' && subPromptRaw.trim()
+                ? summarizeThinkingText(redactSecretsFromText(subPromptRaw), 140)
+                : '') || summary
+            return {
+              key: `${role}:${idx}`,
+              agent: role,
+              status: 'running',
+              ...(model && model !== 'inherit' ? { model } : {}),
+              summary: subSummary,
+            }
+          })
+          const firstRole = children[0]?.agent || 'subagent'
+          seq++
+          events.push({
+            seq,
+            kind: 'subagent',
+            name: 'invoke_subagent',
+            status: 'ok',
+            summary,
+            children,
+            role: firstRole,
+            action: summary,
+            ...(occurredAt ? { occurredAt } : {}),
+            step_index: step.step_index ?? null,
+          })
+          const rolesLabel = children.map((c) => c.agent).join(', ')
+          bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
+          continue
+        }
       }
 
       const rawAction = unquoteTranscriptString(args?.toolAction)
@@ -3405,28 +3519,47 @@ export async function streamTurnTrailIfChanged(
   if (!marker || marker.held) {
     return { streamed: false, reason: 'no_active_turn' }
   }
-  if (!state.session_id && !marker.remoteTurn) {
-    return { streamed: false, reason: 'not_attached' }
+  const noticeTurnIds = currentTurnNoticeIds(connectionId, {
+    dir: connectionsDir,
+    connectionState: state,
+    marker,
+  })
+  const checkJobOnlyTurn = isCurrentTurnCheckJobOnly(connectionId, {
+    dir: connectionsDir,
+    connectionState: state,
+    marker,
+  })
+  // During a mid-wait pause while a parent room command is parked in `heldParent`,
+  // the parent room command still owns the server's active source-bound attempt.
+  // Keep pause steps out of the parent command's chat trail (decision 02f4ce2b).
+  if (marker.heldParent && !marker.otherWake) {
+    if (noticeTurnIds) return { streamed: false, reason: 'notice_turn' }
+    if (checkJobOnlyTurn) return { streamed: false, reason: 'check_job_turn' }
   }
-  // A turn woken only by DevSpec notices or check jobs has no command turn to carry a
-  // trail: the server would file it under the previous command (notice-reply.mjs).
-  if (currentTurnNoticeIds(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
-    return { streamed: false, reason: 'notice_turn' }
-  }
-  if (isCurrentTurnCheckJobOnly(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
-    return { streamed: false, reason: 'check_job_turn' }
+  const turnSubject = workSubjectFromMarker(marker, { localTurn: state.local_turn })
+  const isAutomationTurn = turnSubject?.kind === 'automation_run'
+  const isNonCommandWakeTrail = Boolean(
+    noticeTurnIds ||
+      checkJobOnlyTurn ||
+      isAutomationTurn ||
+      (isNonCommandWorkSubject(turnSubject) && turnSubject?.kind !== 'terminal'),
+  )
+  // DevSpecV2 accepts sessionless `phase: 'trail'` only for a running automation run;
+  // all other wakes (commands, notices, check jobs, terminal, continuations) require
+  // an attached `session_id` (where non-command wakes route via `nonCommandDiagnosticsOnly`).
+  if (!state.session_id) {
+    const sessionlessAutomationAllowed =
+      isAutomationTurn ||
+      (!turnSubject && marker.remoteTurn && !noticeTurnIds && !checkJobOnlyTurn)
+    if (!sessionlessAutomationAllowed) {
+      return { streamed: false, reason: 'not_attached' }
+    }
   }
   const isLocalMirroredTurn = Boolean(
     !marker.remoteTurn &&
+      !isNonCommandWakeTrail &&
       (marker.localPromptMirrored || marker.localTurn || state.local_turn),
   )
-  if (marker.backgroundContinuation && !isLocalMirroredTurn) {
-    const reqState = readRequestState(connectionId, { dir: connectionsDir })
-    const hasOpenCommand = [...reqState.open.values()].some((r) => r.kind === 'command')
-    if (!hasOpenCommand) {
-      return { streamed: false, reason: 'background_continuation_turn' }
-    }
-  }
   const tPath =
     normalizeTranscriptPath(state.transcript_path) ||
     inferAntigravityTranscriptPath(state.local_id)
@@ -3450,7 +3583,8 @@ export async function streamTurnTrailIfChanged(
   if (trail.replyPosted) {
     return { streamed: false, reason: 'reply_posted_in_transcript' }
   }
-  if (!trail.markdown || trail.events.length === 0) {
+  const trailMessage = String(trail.markdown || '').trim()
+  if (!trailMessage || trail.events.length === 0) {
     return { streamed: false, reason: 'empty_trail' }
   }
 
@@ -3475,13 +3609,17 @@ export async function streamTurnTrailIfChanged(
   const { token, mcpUrl } = credential
 
   const telemetry = readConnectionTelemetry(connectionId, { home })
+  // For non-command wakes (server_notice, system_notice, check_job, automation_run),
+  // omit `command_turn_id` and `command_turn_unbound` so DevSpecV2 attaches the trail
+  // to the active source-less working attempt (`nonCommandDiagnosticsOnly = true`)
+  // without touching any queued room command or chat transcript.
   const postArgs = {
     connection_id: connectionId,
     ...(state.session_id ? { session_id: state.session_id } : {}),
     agent_name: AGENT_NAME,
     phase: 'trail',
-    message: trail.markdown,
-    work_trail: trail.markdown,
+    message: fitPostMessage(trailMessage),
+    work_trail: trailMessage,
     trail_events: trail.events,
     ...(isLocalMirroredTurn ? { command_turn_unbound: true, local_turn: true } : {}),
     ...(telemetry?.model?.id
@@ -3494,12 +3632,17 @@ export async function streamTurnTrailIfChanged(
       : {}),
   }
 
-  const res = await call({
-    mcpUrl,
-    token,
-    name: 'post_session_message',
-    arguments: postArgs,
-  })
+  let res
+  try {
+    res = await call({
+      mcpUrl,
+      token,
+      name: 'post_session_message',
+      arguments: postArgs,
+    })
+  } catch {
+    return { streamed: false, reason: 'server_refused' }
+  }
   if (res?.isError === true || res?.result?.isError === true) {
     return { streamed: false, reason: 'server_refused' }
   }
@@ -3924,6 +4067,24 @@ export async function handleMirrorTurn(
         }
       }
     }
+    if (fromAPerson && connectionId && !admittedLocalTurn) {
+      try {
+        await call({
+          mcpUrl,
+          token,
+          ...(state.connection_capability
+            ? { connectionCapability: state.connection_capability }
+            : {}),
+          name: 'report_pickup',
+          arguments: {
+            connection_id: connectionId,
+            work_subject: { kind: 'terminal' },
+          },
+        })
+      } catch {
+        /* non-fatal: live heartbeat below also reports busy + work_subject */
+      }
+    }
 
     if (typedRequest && connectionId && state.connection_capability) {
       await openRequest({
@@ -3975,6 +4136,7 @@ export async function handleMirrorTurn(
       }
     }
 
+    let activeTurnMarker = null
     const turnActive = modeArg === 'user_prompt'
     if (turnActive) {
       // What woke the turn (notice-reply.mjs): the wake's own notice ids, checkJobWake,
@@ -3988,6 +4150,9 @@ export async function handleMirrorTurn(
           bgParentContext?.localTurn ||
           existingMarker?.heldParent,
       )
+      const bgParentSubject = workSubjectFromMarker(bgParentContext, {
+        localTurn: state.local_turn,
+      })
       const wake = isBgContinuation
         ? {
             ...(!bgParentHasCommandOrPrompt &&
@@ -4004,11 +4169,12 @@ export async function handleMirrorTurn(
               ? { checkJobWake: true }
               : {}),
             ...(bgParentContext?.otherWake ? { otherWake: true } : {}),
+            ...(bgParentSubject ? { workSubject: bgParentSubject } : {}),
           }
         : isRemoteWakeInput
           ? turnWakeFromText(rawStepContent || text)
           : fromAPerson
-            ? { otherWake: true }
+            ? { otherWake: true, workSubject: { kind: 'terminal' } }
             : null
       const isMidWaitNonCommandWake = Boolean(
         !isBgContinuation &&
@@ -4103,6 +4269,7 @@ export async function handleMirrorTurn(
               ? { noticeReplyAt: null, acceptedNoticeReplyAt: null }
               : {}),
             lastPauseActivityAt: Date.now(),
+            activitySeq: nextActivitySeq(existingMarker),
             pauseStartedAt:
               typeof existingMarker?.pauseStartedAt === 'number'
                 ? existingMarker.pauseStartedAt
@@ -4126,6 +4293,7 @@ export async function handleMirrorTurn(
                   : 0,
                 Date.now(),
               ),
+              activitySeq: nextActivitySeq(existingMarker),
               preserveExplicitReply: true,
             }
           : {
@@ -4144,16 +4312,47 @@ export async function handleMirrorTurn(
               ...(preservedLocalTurn ? { localTurn: preservedLocalTurn } : { localTurn: null }),
               ...mergeTurnWake(
                 isBgContinuation && bgParentHasCommandOrPrompt
-                  ? { otherWake: Boolean(bgParentContext?.otherWake) }
+                  ? {
+                      otherWake: Boolean(bgParentContext?.otherWake),
+                      ...(bgParentSubject ? { workSubject: bgParentSubject } : {}),
+                    }
                   : currentMarkerForMerge,
                 wake,
               ),
+              activitySeq: nextActivitySeq(currentMarkerForMerge),
               ...(isBgContinuation ? { preserveExplicitReply: true } : {}),
             }
       if (typeof latestStep?.step_index === 'number') {
         markerExtra.lastStepIndex = latestStep.step_index
       }
-      writeTurnMarker(connectionId, markerExtra, connectionsDir)
+      activeTurnMarker = writeTurnMarker(connectionId, markerExtra, connectionsDir)
+      const activeSubject = workSubjectFromMarker(activeTurnMarker, {
+        localTurn: state.local_turn,
+      })
+      if (
+        connectionId &&
+        !fromAPerson &&
+        !isBgContinuation &&
+        isNonCommandWorkSubject(activeSubject) &&
+        activeSubject.kind !== 'terminal'
+      ) {
+        try {
+          await call({
+            mcpUrl,
+            token,
+            ...(state.connection_capability
+              ? { connectionCapability: state.connection_capability }
+              : {}),
+            name: 'report_pickup',
+            arguments: {
+              connection_id: connectionId,
+              work_subject: activeSubject,
+            },
+          })
+        } catch {
+          /* non-fatal: live heartbeat below also reports busy + work_subject */
+        }
+      }
     } else {
       // On Stop: check if this turn launched background work (e.g. subagent, async command,
       // or one-shot timer) that has not yet reported back. If so, hold the turn open instead
@@ -4253,6 +4452,8 @@ export async function handleMirrorTurn(
               localTurn: parent.localTurn || null,
               otherWake: Boolean(parent.otherWake),
               backgroundContinuation: Boolean(parent.backgroundContinuation),
+              workSubject: normalizeWorkSubject(parent.workSubject),
+              activitySeq: nextActivitySeq(marker),
               noticeIds: [],
               recordNoticeIds: [],
               checkJobWake: false,
@@ -4344,9 +4545,12 @@ export async function handleMirrorTurn(
       // without calling post_session_message, extract the assistant's final response +
       // work_trail from the transcript and post it so the session room never misses the reply
       // or leaves an open streaming trail bubble as "No response".
+      const isAutomationTurn =
+        workSubjectFromMarker(marker, { localTurn: state?.local_turn })?.kind === 'automation_run'
       const isRemoteTurn = Boolean(marker?.remoteTurn || parsedHookInput?.remote_turn === true)
       const isLocalMirroredTurn = Boolean(
         !isRemoteTurn &&
+          !isAutomationTurn &&
           (marker?.localPromptMirrored || marker?.localTurn || state?.local_turn),
       )
       const isUnboundBgContinuation = Boolean(
@@ -4375,7 +4579,7 @@ export async function handleMirrorTurn(
             call, mcpUrl, token, state, connectionId, agentName, message: tellText, marker, connectionsDir,
           })
         }
-      } else if (turnFailure && isRemoteTurn && sessionId && !isUnboundBgContinuation) {
+      } else if (turnFailure && isRemoteTurn && !isAutomationTurn && sessionId && !isUnboundBgContinuation) {
         // The turn died on an error before the model could answer (item 408ad47b):
         // tell the room in Antigravity's own words instead of mirroring nothing. Posted
         // even after an explicit progress post, because the command still failed. An
@@ -4410,6 +4614,7 @@ export async function handleMirrorTurn(
         }
       } else if (
         !hadExplicitReply &&
+        !isAutomationTurn &&
         sessionId &&
         !isUnboundBgContinuation &&
         (isRemoteTurn || isLocalMirroredTurn || hadStreamedTrail)
@@ -4521,6 +4726,7 @@ export async function handleMirrorTurn(
           agent_name: agentName,
           status: 'live',
           busy: false,
+          work_subject: null,
           ...usageRefusalArgument(connectionId, { dir: connectionsDir }),
         }
         await call({
@@ -4591,6 +4797,12 @@ export async function handleMirrorTurn(
     }
 
     if (connectionId) {
+      const liveMarker = activeTurnMarker || readTurnMarker(connectionId, connectionsDir)
+      const liveSubject = workSubjectFromMarker(liveMarker, { localTurn: state.local_turn })
+      const liveProgress = turnProgressMarker(liveMarker, {
+        ownedCount: liveMarker ? readOwnedLines(connectionId, liveMarker, connectionsDir).length : 0,
+        localTurn: state.local_turn,
+      })
       await call({
         mcpUrl,
         token,
@@ -4600,6 +4812,8 @@ export async function handleMirrorTurn(
           agent_name: agentName,
           status: 'live',
           busy: true,
+          ...(liveSubject ? { work_subject: liveSubject } : {}),
+          ...(liveProgress ? { progress_marker: liveProgress } : {}),
         },
       })
     }

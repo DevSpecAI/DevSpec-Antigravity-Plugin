@@ -285,6 +285,10 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
           {
             ...(existingMarker ? {} : inferred || { remoteTurn: Boolean(state?.session_id) }),
             lastToolAt: now,
+            activitySeq:
+              (typeof existingMarker?.activitySeq === 'number' && Number.isFinite(existingMarker.activitySeq)
+                ? existingMarker.activitySeq
+                : 0) + 1,
             preserveExplicitReply: true,
           },
           connectionsDir,

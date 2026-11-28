@@ -320,7 +320,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
         transcriptPath: transcriptFile,
       })
 
-      // 1st PreInvocation: mirrors local_prompt + sets busy: true
+      // 1st PreInvocation: opens terminal working attempt + mirrors local_prompt + sets busy: true with terminal work_subject
       const first = await handleMirrorTurn('user_prompt', hookInput, {
         env: {},
         connectionsDir: tmpDir,
@@ -328,11 +328,18 @@ describe('Antigravity native hook payload & transcript handling', () => {
         call: mockCall,
       })
       assert.equal(first.ok, true)
-      assert.equal(calls.length, 2)
-      assert.equal(calls[0].name, 'post_session_message')
-      assert.equal(calls[0].arguments.message, 'Ship parity item 1')
-      assert.equal(calls[1].name, 'heartbeat_connection')
-      assert.equal(calls[1].arguments.busy, true)
+      assert.equal(calls.length, 3)
+      assert.equal(calls[0].name, 'report_pickup')
+      assert.deepEqual(calls[0].arguments, {
+        connection_id: connId,
+        work_subject: { kind: 'terminal' },
+      })
+      assert.equal(calls[1].name, 'post_session_message')
+      assert.equal(calls[1].arguments.message, 'Ship parity item 1')
+      assert.equal(calls[2].name, 'heartbeat_connection')
+      assert.equal(calls[2].arguments.busy, true)
+      assert.deepEqual(calls[2].arguments.work_subject, { kind: 'terminal' })
+      assert.ok(typeof calls[2].arguments.progress_marker === 'string' && calls[2].arguments.progress_marker.length > 0)
 
       // Append PLANNER_RESPONSE (mid-turn tool step) -> next PreInvocation is deduplicated
       fs.appendFileSync(
@@ -351,7 +358,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
         call: mockCall,
       })
       assert.equal(second.skipped, 'mid_turn_pre_invocation')
-      assert.equal(calls.length, 2)
+      assert.equal(calls.length, 3)
 
       // Launch a subagent in this turn -> Stop holds the turn open
       const launch = launchedAntigravityBackgroundWork(
@@ -1096,7 +1103,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       }
 
       // 1. Even if .turn was missing when PostToolUse ran, inferTurnContextFromTranscript recovers noticeIds
-      //    and suppresses unbound trail streaming.
+      //    and streams live phase:'trail' diagnostics (omitting command_turn_id & command_turn_unbound).
       await runPostToolDispatch(
         JSON.stringify({
           conversationId: convId,
@@ -1111,11 +1118,13 @@ describe('Antigravity native hook payload & transcript handling', () => {
       )
       const markerAfterTool = readTurnMarker(connId, connectionsDir)
       assert.deepEqual(markerAfterTool?.noticeIds, [noticeId])
-      assert.equal(
-        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail').length,
-        0,
-        'notice turn tool call must never stream an unbound room-command trail',
+      const firstTrails = calls.filter(
+        (c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail',
       )
+      assert.equal(firstTrails.length, 1, 'standalone notice turn streams live phase:trail diagnostics')
+      assert.equal(firstTrails[0].arguments.command_turn_id, undefined)
+      assert.equal(firstTrails[0].arguments.command_turn_unbound, undefined)
+      assert.ok(String(firstTrails[0].arguments.message || '').trim().length > 0)
 
       // 2. Stop holds .turn open because background task `${convId}/task-2` is in flight!
       const stopHeld = await handleMirrorTurn(
@@ -1173,7 +1182,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
         'background task stdout containing owner_message JSON must not set otherWake on a notice turn',
       )
 
-      // 4. Tool call during the background-task continuation turn still preserves noticeIds and sends no trail
+      // 4. Tool call during the background-task continuation turn still preserves noticeIds
+      //    and streams updated phase:'trail' diagnostics (never phase:'answer').
+      calls.length = 0
       await runPostToolDispatch(
         JSON.stringify({
           conversationId: convId,
@@ -1187,12 +1198,13 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { env: {}, home: tmpHome, call: mockCall },
       )
       assert.equal(
-        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail').length,
+        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail').length,
         0,
-        'background continuation of notice turn must not stream an unbound room-command trail',
+        'background continuation of notice turn must never post a room chat answer',
       )
 
       // 5. Final Stop reconciles the finished background task, ends the notice turn quietly without scraping terminal text, and completes the turn!
+      calls.length = 0
       const stopFinal = await handleMirrorTurn(
         'stop',
         JSON.stringify({ conversationId: convId, transcriptPath }),

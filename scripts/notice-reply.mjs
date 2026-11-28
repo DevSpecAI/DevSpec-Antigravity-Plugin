@@ -39,10 +39,16 @@
 import { isCheckJobWakeText } from './check-job.mjs'
 import { NO_REQUEST } from './requests.mjs'
 import {
+  commandPickupIdentity,
   commandTurnFromCommand,
   commandTurnsFromEntry,
   mergeCommandTurns,
 } from './turn-completion.mjs'
+import {
+  normalizeWorkSubject,
+  workSubjectFromEntry,
+  workSubjectFromNotice,
+} from './work-subject.mjs'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -265,10 +271,15 @@ function splitByAudience(ids, audienceOf) {
 export function turnWakeFromEntry(entry) {
   if (!entry || typeof entry !== 'object') return null
   if (entry.type === 'canonical_control') return null
+  const workSubject = workSubjectFromEntry(entry)
   if (entry.type === 'check_job') {
     const rawJobId = entry.dispatch?.check_job_id || entry.dispatch?.id || entry.check_job_id || entry.id || null
     const checkJobIds = typeof rawJobId === 'string' && UUID.test(rawJobId) ? [rawJobId.toLowerCase()] : []
-    return { checkJobWake: true, ...(checkJobIds.length > 0 ? { checkJobIds } : {}) }
+    return {
+      checkJobWake: true,
+      ...(checkJobIds.length > 0 ? { checkJobIds } : {}),
+      ...(workSubject ? { workSubject } : {}),
+    }
   }
   if (entry.type === 'canonical_system_notices') {
     const notices = Array.isArray(entry.ingress?.system_notices) ? entry.ingress.system_notices : []
@@ -277,10 +288,25 @@ export function turnWakeFromEntry(entry) {
       : notices.map((notice) => notice?.notice_id)
     const audiences = new Map(notices.map((notice) => [notice?.notice_id, noticeAudience(notice)]))
     const split = splitByAudience(ids, (id) => audiences.get(id))
-    return split.noticeIds || split.recordNoticeIds ? split : null
+    return split.noticeIds || split.recordNoticeIds
+      ? { ...split, ...(workSubject ? { workSubject } : {}) }
+      : null
+  }
+  if (entry.type === 'automation_run') {
+    const rawRunId = entry.dispatch?.run_id || entry.dispatch?.id || entry.run_id || entry.id || null
+    const automationRunId = typeof rawRunId === 'string' && UUID.test(rawRunId) ? rawRunId.toLowerCase() : null
+    return {
+      otherWake: true,
+      ...(automationRunId ? { automationRunId } : {}),
+      ...(workSubject ? { workSubject } : {}),
+    }
   }
   const commandTurns = commandTurnsFromEntry(entry)
-  return { otherWake: true, ...(commandTurns.length > 0 ? { commandTurns } : {}) }
+  return {
+    otherWake: true,
+    ...(commandTurns.length > 0 ? { commandTurns } : {}),
+    ...(workSubject ? { workSubject } : {}),
+  }
 }
 
 /**
@@ -290,8 +316,11 @@ export function turnWakeFromEntry(entry) {
 export function turnWakeFromText(text) {
   const noticeIds = []
   const audiences = new Map()
+  const noticeSubjects = []
   const commands = []
+  const commandMessageIds = []
   const checkJobIds = []
+  let automationRunId = null
   let checkJobWake = false
   let otherWake = false
   for (const line of String(text || '').split('\n')) {
@@ -307,9 +336,11 @@ export function turnWakeFromText(text) {
     if (event.type === 'system_notice' && typeof event.notice_id === 'string') {
       noticeIds.push(event.notice_id)
       audiences.set(event.notice_id, noticeAudience(event))
+      const subject = workSubjectFromNotice(event)
+      if (subject) noticeSubjects.push(subject)
     } else if (event.type === 'check_job') {
       checkJobWake = true
-      const rawJobId = event.check_job_id || event.id
+      const rawJobId = event.dispatch?.check_job_id || event.dispatch?.id || event.check_job_id || event.id
       if (typeof rawJobId === 'string' && UUID.test(rawJobId)) checkJobIds.push(rawJobId.toLowerCase())
     } else if (event.type === 'wake') {
       if (event.reason === 'exact_connection_system_notice') {
@@ -318,16 +349,46 @@ export function turnWakeFromText(text) {
         checkJobWake = true
       } else {
         otherWake = true
+        if (event.reason === 'automation_run' && typeof event.run_id === 'string' && UUID.test(event.run_id)) {
+          automationRunId = event.run_id.toLowerCase()
+        }
       }
     } else if (event.type === 'owner_message' || event.type === 'automation_run') {
       otherWake = true
       // The wake line carries the canonical command under `message`, turn id included.
-      if (event.type === 'owner_message') commands.push(commandTurnFromCommand(event.message))
+      if (event.type === 'owner_message') {
+        commands.push(commandTurnFromCommand(event.message))
+        const rawMsgId = event.message_id || event.message?.message_id
+        if (typeof rawMsgId === 'string' && UUID.test(rawMsgId)) {
+          commandMessageIds.push(rawMsgId.toLowerCase())
+        }
+      } else {
+        const rawRunId = event.dispatch?.run_id || event.dispatch?.id || event.run_id || event.id
+        if (typeof rawRunId === 'string' && UUID.test(rawRunId)) {
+          automationRunId = rawRunId.toLowerCase()
+        }
+      }
     }
   }
   if (otherWake) {
     const commandTurns = mergeCommandTurns([], commands)
-    return { otherWake: true, ...(commandTurns.length > 0 ? { commandTurns } : {}) }
+    const pickup = commandPickupIdentity(commandTurns)
+    const commandId =
+      (typeof pickup.command_message_id === 'string' && UUID.test(pickup.command_message_id)
+        ? pickup.command_message_id.toLowerCase()
+        : null) ||
+      (commandMessageIds.length > 0 ? commandMessageIds[commandMessageIds.length - 1] : null)
+    const workSubject = commandId
+      ? { kind: 'command', id: commandId }
+      : automationRunId
+        ? { kind: 'automation_run', id: automationRunId }
+        : null
+    return {
+      otherWake: true,
+      ...(commandTurns.length > 0 ? { commandTurns } : {}),
+      ...(automationRunId ? { automationRunId } : {}),
+      ...(workSubject ? { workSubject } : {}),
+    }
   }
   if (noticeIds.length === 0) {
     for (const match of String(text || '').matchAll(/system_notice_ids\s*:\s*(\[[^\]]*\])/g)) {
@@ -341,10 +402,23 @@ export function turnWakeFromText(text) {
   const split = splitByAudience(noticeIds, (id) => audiences.get(id))
   const uniqueCheckJobIds = uniqueIds(checkJobIds)
   if (split.noticeIds || split.recordNoticeIds || checkJobWake) {
+    const fallbackNoticeId =
+      (split.noticeIds && split.noticeIds[split.noticeIds.length - 1]) ||
+      (split.recordNoticeIds && split.recordNoticeIds[split.recordNoticeIds.length - 1]) ||
+      null
+    const workSubject =
+      uniqueCheckJobIds.length > 0
+        ? { kind: 'check_job', id: uniqueCheckJobIds[uniqueCheckJobIds.length - 1] }
+        : noticeSubjects.length > 0
+          ? noticeSubjects[noticeSubjects.length - 1]
+          : fallbackNoticeId
+            ? { kind: 'system_notice', id: fallbackNoticeId.toLowerCase() }
+            : null
     return {
       ...split,
       ...(checkJobWake ? { checkJobWake: true } : {}),
       ...(uniqueCheckJobIds.length > 0 ? { checkJobIds: uniqueCheckJobIds } : {}),
+      ...(workSubject ? { workSubject } : {}),
     }
   }
   return null
@@ -357,13 +431,19 @@ export function turnWakeFromText(text) {
  */
 export function mergeTurnWake(marker, wake) {
   if (!wake) return {}
+  const incomingSubject = normalizeWorkSubject(wake.workSubject)
+  const existingSubject = normalizeWorkSubject(marker?.workSubject)
   if (wake.otherWake) {
     const brought = mergeCommandTurns([], wake.commandTurns)
+    const workSubject = incomingSubject || existingSubject
+    const automationRunId = wake.automationRunId ?? marker?.automationRunId ?? null
     return {
       otherWake: true,
       ...(brought.length > 0
         ? { commandTurns: mergeCommandTurns(marker?.commandTurns, brought) }
         : {}),
+      ...(automationRunId ? { automationRunId } : {}),
+      ...(workSubject ? { workSubject } : {}),
     }
   }
   const held = Array.isArray(marker?.noticeIds) ? marker.noticeIds : []
@@ -372,11 +452,13 @@ export function mergeTurnWake(marker, wake) {
   const recordNoticeIds = [...new Set([...heldRecord, ...(wake.recordNoticeIds ?? [])])]
   const checkJobIds = uniqueIds([...heldJobs, ...validIds(wake.checkJobIds)])
   const checkJobWake = Boolean(marker?.checkJobWake || wake.checkJobWake)
+  const workSubject = !marker?.otherWake ? (incomingSubject || existingSubject) : null
   return {
     noticeIds: [...new Set([...held, ...(wake.noticeIds ?? [])])],
     ...(recordNoticeIds.length > 0 ? { recordNoticeIds } : {}),
     ...(checkJobWake ? { checkJobWake: true } : {}),
     ...(checkJobIds.length > 0 ? { checkJobIds } : {}),
+    ...(workSubject ? { workSubject } : {}),
   }
 }
 
