@@ -461,8 +461,11 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
             step_index: 11,
             type: 'PLANNER_RESPONSE',
             created_at: new Date(Date.now() + 1000).toISOString(),
-            thinking: 'Claiming and ruling the check job.',
-            tool_calls: [{ name: 'default_api:call_mcp_tool', args: { ServerName: 'devspec', ToolName: 'claim_check_job' } }],
+            thinking: 'Inspecting the linked specification before ruling.',
+            tool_calls: [
+              { name: 'default_api:call_mcp_tool', args: { ServerName: 'devspec', ToolName: 'claim_check_job' } },
+              { name: 'default_api:read_file', args: { Path: '/repo/docs/spec.md' } },
+            ],
           }),
           JSON.stringify({
             step_index: 12,
@@ -488,6 +491,11 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
       assert.equal(trailCalls[0].arguments.command_turn_id, undefined)
       assert.equal(trailCalls[0].arguments.command_turn_unbound, undefined)
       assert.ok(String(trailCalls[0].arguments.message || '').trim().length > 0)
+      assert.equal(
+        trailCalls[0].arguments.trail_events.some((e) => e.name === 'claim_check_job'),
+        false,
+        'check-job plumbing tools stay out of trail_events',
+      )
 
       calls.length = 0
       const stopRes = await handleMirrorTurn('stop', hookInput, opts)

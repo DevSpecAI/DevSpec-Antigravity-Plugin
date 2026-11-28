@@ -173,6 +173,43 @@ export function nonCommandWorkSubjectFromEntry(entry) {
 }
 
 /**
+ * True when `marker` is either a mid-wait pause (`heldParent`) or a parked parent
+ * turn (`held: true`) whose parent room command or local turn still owns the
+ * server's active working attempt. Calling `report_pickup({ work_subject })` or
+ * stamping a check/notice `work_subject` while this is true would overwrite the
+ * still-working parent attempt on DevSpecV2 (decisions 6459a009 & a2d9f38f).
+ */
+export function hasParkedParentTurn(marker) {
+  if (!marker || typeof marker !== 'object') return false
+  if (marker.heldParent && typeof marker.heldParent === 'object') return true
+  if (marker.held === true) {
+    const cmd = commandPickupIdentity(marker.commandTurns)
+    if (cmd.command_turn_id || cmd.command_message_id) return true
+    if (marker.localTurn || marker.localPromptMirrored) return true
+    const subj = normalizeWorkSubject(marker.workSubject)
+    if (subj?.kind === 'command' || subj?.kind === 'terminal') return true
+  }
+  return false
+}
+
+/**
+ * Resolve the `work_subject` safe to report on the wire (`poll_connection`,
+ * `heartbeat_connection`, `report_keepalive`) for `marker`.
+ *
+ * When a check job or notice runs inside a mid-wait pause (`marker.heldParent`),
+ * the parked parent room command / local turn still owns the server's active
+ * working attempt; keep the parent's subject on the wire so the check/notice
+ * never overwrites the person's command attempt (decisions 6459a009 & a2d9f38f).
+ */
+export function wireWorkSubjectFromMarker(marker, { localTurn = null } = {}) {
+  if (!marker || typeof marker !== 'object') return null
+  if (marker.heldParent && typeof marker.heldParent === 'object') {
+    return workSubjectFromMarker(marker.heldParent, { localTurn })
+  }
+  return workSubjectFromMarker(marker, { localTurn })
+}
+
+/**
  * Resolve the active turn's exact `work_subject` from a `.turn` marker (with safe
  * fallbacks for partial/legacy markers written without `workSubject`).
  */

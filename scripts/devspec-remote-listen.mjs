@@ -953,14 +953,28 @@ export async function processListenerInboxTick(
       }
       // A room command names itself (`command_turn_id` + `command_message_id`, never
       // mixed with `work_subject`), starting exactly the command this turn was given
-      // and sparing any waiting behind it (commandPickupIdentity). A non-command wake
-      // (server_notice, system_notice, check_job, automation_run) opens a source-less
-      // working attempt tagged with its exact `work_subject` — never an unnamed pickup,
-      // so waiting room commands stay untouched (decision 6459a009, item 2145bd84).
+      // and sparing any waiting behind it (commandPickupIdentity). A standalone
+      // non-command wake (server_notice, system_notice, check_job, automation_run)
+      // opens a source-less working attempt tagged with its exact `work_subject` —
+      // never an unnamed pickup, so waiting room commands stay untouched (decision
+      // 6459a009, item 2145bd84).
+      //
+      // CRITICAL (decisions 6459a009 & a2d9f38f): when a check job or notice is
+      // delivered during a mid-wait pause while a parent turn is parked waiting on
+      // background work (`existingMarker.held === true` or `existingMarker.heldParent`),
+      // the parent room-command/local attempt is STILL working on the server. Calling
+      // `report_pickup({ work_subject })` here would reuse that still-working attempt
+      // and stamp the check/notice onto the person's command, so skip the pickup here.
+      const existingMarkerBeforeWake = readTurnMarker(connectionId, connectionsDir)
+      const parkedParentActive = Boolean(
+        existingMarkerBeforeWake &&
+          (existingMarkerBeforeWake.held === true || existingMarkerBeforeWake.heldParent),
+      )
       const startsCommand = commandPickupIdentity(commandTurnsFromEntry(rec.entry))
-      const nonCommandSubject = startsCommand.command_turn_id
-        ? null
-        : nonCommandWorkSubjectFromEntry(rec.entry)
+      const nonCommandSubject =
+        startsCommand.command_turn_id || parkedParentActive
+          ? null
+          : nonCommandWorkSubjectFromEntry(rec.entry)
       const pickupArgs = startsCommand.command_turn_id
         ? { connection_id: connectionId, ...startsCommand }
         : nonCommandSubject

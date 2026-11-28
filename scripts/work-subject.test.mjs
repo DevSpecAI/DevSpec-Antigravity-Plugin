@@ -51,6 +51,7 @@ import {
   normalizeWorkSubject,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
+  wireWorkSubjectFromMarker,
   workSubjectFromEntry,
   workSubjectFromMarker,
   workSubjectFromNotice,
@@ -665,6 +666,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
     const subEvent = events.find((e) => e.kind === 'subagent')
     assert.ok(subEvent, 'single-subagent invoke_subagent emits kind:subagent')
     assert.equal(subEvent.role, 'Codebase Auditor')
+    assert.equal(subEvent.prompt, 'Verify all call sites of parseWorkSubjectArg.')
     assert.deepEqual(subEvent.children, [
       {
         key: 'Codebase Auditor:0',
@@ -672,6 +674,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         status: 'running',
         model: 'flash',
         summary: 'Verify all call sites of parseWorkSubjectArg.',
+        prompt: 'Verify all call sites of parseWorkSubjectArg.',
       },
     ])
     assert.match(markdown, /`invoke_subagent` — `Codebase Auditor`/)
@@ -686,5 +689,98 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       { output: '{"conversationId":"conv-sub-99"}' },
     )
     assert.deepEqual(bg, { id: 'conv-sub-99', kind: 'subagent', label: 'Codebase Auditor' })
+  })
+
+  it('visibly marks multi-paragraph subagent prompt previews with ellipsis and preserves full prompt (requirement 3c5147a7)', () => {
+    const multiParaPrompt = 'First short paragraph.\n\nSecond paragraph with full details and requirements.'
+    const transcript = JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-28T18:00:01.000Z',
+      tool_calls: [
+        {
+          name: 'default_api:invoke_subagent',
+          args: { TypeName: 'self', Role: 'Verifier', Prompt: multiParaPrompt },
+        },
+      ],
+    })
+    const { events } = extractAntigravityTrailFromTranscript(transcript, {
+      sinceMs: Date.parse('2026-11-28T18:00:00.000Z'),
+    })
+    const subEvent = events.find((e) => e.kind === 'subagent')
+    assert.ok(subEvent)
+    assert.equal(subEvent.summary, 'First short paragraph.…')
+    assert.equal(subEvent.children[0].summary, 'First short paragraph.…')
+    assert.equal(subEvent.prompt, multiParaPrompt)
+    assert.equal(subEvent.children[0].prompt, multiParaPrompt)
+  })
+
+  it('preserves structured refusal details from streamTurnTrailIfChanged (requirement 4e32d1a5)', async () => {
+    const fx = makeEnvFixture({ sessionId: SESS_ID })
+    try {
+      const t0 = Date.now()
+      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'check_job', id: CHECK_JOB_ID } }, fx.connDir)
+      fs.writeFileSync(
+        fx.transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0 + 100).toISOString(),
+          tool_calls: [{ name: 'default_api:read_file', args: { Path: '/repo/a.ts' } }],
+        }) + '\n',
+      )
+      const refusalPayload = {
+        outcome: 'already_finalized',
+        terminal: true,
+        retryable: false,
+        awaiting_input: false,
+        delivery: { status: 'skipped', outcome: 'already_finalized', terminal: true, retryable: false },
+        error: 'Turn already finalized',
+      }
+      const res = await streamTurnTrailIfChanged(fx.state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async () => ({ isError: true, content: [{ type: 'text', text: JSON.stringify(refusalPayload) }] }),
+      })
+      assert.equal(res.streamed, false)
+      assert.equal(res.reason, 'server_refused')
+      assert.equal(res.outcome, 'already_finalized')
+      assert.equal(res.terminal, true)
+      assert.equal(res.retryable, false)
+      assert.equal(res.awaiting_input, false)
+      assert.deepEqual(res.delivery, refusalPayload.delivery)
+      assert.equal(res.refusal.error, 'Turn already finalized')
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('keeps parked parent room-command subject intact and never emits non-command pickup during a mid-wait check pause (decisions 6459a009 & a2d9f38f)', () => {
+    const parentTurnId = '77777777-7777-4777-8777-777777777777'
+    const parentMsgId = '88888888-8888-4888-8888-888888888888'
+    const parentMarker = {
+      startedAt: 1_700_000_000_000,
+      held: true,
+      remoteTurn: true,
+      otherWake: true,
+      commandTurns: [{ turnId: parentTurnId, messageId: parentMsgId, sequence: 1 }],
+      workSubject: { kind: 'command', id: parentMsgId },
+    }
+    const pauseMarker = {
+      startedAt: 1_700_000_000_000,
+      held: false,
+      heldParent: parentMarker,
+      remoteTurn: true,
+      checkJobWake: true,
+      checkJobIds: [CHECK_JOB_ID],
+      workSubject: { kind: 'check_job', id: CHECK_JOB_ID },
+    }
+    assert.deepEqual(wireWorkSubjectFromMarker(pauseMarker), { kind: 'command', id: parentMsgId })
+    const planned = planTurnActivity(null, pauseMarker)
+    assert.equal(
+      planned.steps.filter((s) => s.verb === 'pickup').length,
+      0,
+      'must not emit non-command report_pickup over a parked parent room command',
+    )
   })
 })

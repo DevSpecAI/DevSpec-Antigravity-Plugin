@@ -129,6 +129,7 @@ import {
   sameWorkSubject,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
+  wireWorkSubjectFromMarker,
   workSubjectFromMarker,
 } from './work-subject.mjs'
 
@@ -1145,18 +1146,28 @@ export function planTurnActivity(
 ) {
   const sameTurn = Boolean(seen && marker && seen.startedAt === marker.startedAt)
   // The command the turn was given, when one started it; empty otherwise.
-  const startedBy = commandPickupIdentity(marker?.commandTurns)
-  const localAttemptId = localTurnToComplete(localTurn || marker?.localTurn, sessionId)
-  const workSubject = workSubjectFromMarker(marker, { localTurn })
+  const hasHeldParent = Boolean(marker?.heldParent && typeof marker.heldParent === 'object')
+  const startedBy = commandPickupIdentity(
+    hasHeldParent ? marker.heldParent.commandTurns : marker?.commandTurns,
+  )
+  const localAttemptId = localTurnToComplete(
+    localTurn || (hasHeldParent ? marker.heldParent.localTurn : marker?.localTurn),
+    sessionId,
+  )
+  const workSubject = wireWorkSubjectFromMarker(marker, { localTurn })
   const nonCommandSubject =
-    !startedBy.command_turn_id && isNonCommandWorkSubject(workSubject) ? workSubject : null
-  const isNonCommandTurn = Boolean(!startedBy.command_turn_id && (localAttemptId || nonCommandSubject))
-  const progressMarker = marker ? turnProgressMarker(marker, { ownedCount, localTurn }) : null
-  const pickupIdentity = startedBy.command_turn_id
-    ? startedBy
-    : !localAttemptId && nonCommandSubject
-      ? { work_subject: nonCommandSubject }
+    !hasHeldParent && !startedBy.command_turn_id && isNonCommandWorkSubject(workSubject)
+      ? workSubject
       : null
+  const isNonCommandTurn = Boolean(!hasHeldParent && !startedBy.command_turn_id && (localAttemptId || nonCommandSubject))
+  const progressMarker = marker ? turnProgressMarker(marker, { ownedCount, localTurn }) : null
+  const pickupIdentity = hasHeldParent
+    ? null
+    : startedBy.command_turn_id
+      ? startedBy
+      : !localAttemptId && nonCommandSubject
+        ? { work_subject: nonCommandSubject }
+        : null
   const keepsAlive = sameTurn
     ? seen.nonCommandTurn
       ? true
@@ -2809,7 +2820,7 @@ async function main() {
           const activeNow = isTurnMarkerActive(m)
           if (activeNow !== (lastBusySent === true)) return true
           if (activeNow) {
-            const subjectNow = workSubjectFromMarker(m, { localTurn: s?.local_turn ?? null })
+            const subjectNow = wireWorkSubjectFromMarker(m, { localTurn: s?.local_turn ?? null })
             if (!sameWorkSubject(subjectNow, lastWorkSubjectSent)) return true
           }
           const localTurnKey = s?.local_turn ? JSON.stringify(s.local_turn) : null
@@ -2872,7 +2883,7 @@ async function main() {
     const marker = readTurnMarker(connectionId)
     const turnActive = isTurnMarkerActive(marker)
     const currentWorkSubject = turnActive
-      ? workSubjectFromMarker(marker, { localTurn: liveState?.local_turn ?? null })
+      ? wireWorkSubjectFromMarker(marker, { localTurn: liveState?.local_turn ?? null })
       : null
     const currentProgressMarker = turnActive
       ? turnProgressMarker(marker, {

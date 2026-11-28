@@ -75,6 +75,7 @@ import {
   normalizeWorkSubject,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
+  wireWorkSubjectFromMarker,
   workSubjectFromMarker,
 } from './work-subject.mjs'
 import {
@@ -2786,17 +2787,37 @@ function unquoteTranscriptString(val) {
   return trimmed
 }
 
-export function summarizeThinkingText(text, maxLen = 140) {
+/**
+ * Single-line collapsed preview ceiling for Activity rows (requirement 3c5147a7).
+ * Logical justification: 140 chars fits one scannable collapsed line in the Agents
+ * sidebar without wrapping, while the full redacted text (up to TRAIL_FIELD_MAX_CHARS
+ * = 4000, matching DevSpecV2 MAX_DETAIL_CHARS) is always carried alongside on the
+ * event/child (`text` for thinking, `prompt`/`detail` for subagents) so nothing is
+ * silently lost.
+ */
+export const SUBAGENT_PROMPT_PREVIEW_MAX_CHARS = 140
+
+export function summarizeThinkingText(text, maxLen = SUBAGENT_PROMPT_PREVIEW_MAX_CHARS) {
   if (typeof text !== 'string') return ''
-  const firstParagraph = text
+  const paragraphs = text
     .trim()
-    .split(/\r?\n\r?\n/)[0]
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!firstParagraph) return ''
-  return firstParagraph.length > maxLen
-    ? `${firstParagraph.slice(0, maxLen - 1).trimEnd()}…`
-    : firstParagraph
+    .split(/\r?\n\r?\n/)
+    .map((p) => p.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  if (paragraphs.length === 0) return ''
+  const firstParagraph = paragraphs[0]
+  const omittedLaterParagraphs = paragraphs.length > 1
+  if (firstParagraph.length > maxLen) {
+    return `${firstParagraph.slice(0, maxLen - 1).trimEnd()}…`
+  }
+  if (omittedLaterParagraphs) {
+    const trimmed =
+      firstParagraph.length >= maxLen
+        ? firstParagraph.slice(0, maxLen - 1).trimEnd()
+        : firstParagraph
+    return trimmed.endsWith('…') ? trimmed : `${trimmed}…`
+  }
+  return firstParagraph
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -2917,7 +2938,7 @@ export function isRemotePlumbingToolCall(toolName, args = {}) {
   if (isSessionReplyToolCall(toolName, args)) return true
   const { effectiveName: name, effectiveArgs } = unwrapMcpCallArgs(toolName, args)
   if (
-    /(?:^|:|__|_)(?:post_session_message|heartbeat_connection|poll_connection|report_pickup|report_keepalive|report_complete|report_blocked|register_connection|attach_connection)$/.test(
+    /(?:^|:|__|_)(?:post_session_message|heartbeat_connection|poll_connection|report_pickup|report_keepalive|report_complete|report_blocked|register_connection|attach_connection|claim_check_job|record_check_rulings)$/.test(
       name,
     )
   ) {
@@ -3331,10 +3352,13 @@ export function extractAntigravityTrailFromTranscript(
           const rawAction = unquoteTranscriptString(args?.toolAction)
           const rawSummary = unquoteTranscriptString(args?.toolSummary)
           const rawPrompt = unquoteTranscriptString(args?.Prompt ?? effectiveSubagents[0]?.Prompt)
-          const promptSummary =
+          const fullPrompt =
             typeof rawPrompt === 'string' && rawPrompt.trim()
-              ? summarizeThinkingText(redactSecretsFromText(rawPrompt), 140)
+              ? clampTrailField(redactSecretsFromText(rawPrompt.trim()))
               : ''
+          const promptSummary = fullPrompt
+            ? summarizeThinkingText(fullPrompt, SUBAGENT_PROMPT_PREVIEW_MAX_CHARS)
+            : ''
           const summary =
             (typeof rawAction === 'string' && rawAction.trim()) ||
             (typeof rawSummary === 'string' && rawSummary.trim()) ||
@@ -3344,9 +3368,13 @@ export function extractAntigravityTrailFromTranscript(
             const role = unquoteTranscriptString(sub?.Role || sub?.TypeName) || 'subagent'
             const model = unquoteTranscriptString(sub?.Model) || undefined
             const subPromptRaw = unquoteTranscriptString(sub?.Prompt)
+            const subFullPrompt =
+              typeof subPromptRaw === 'string' && subPromptRaw.trim()
+                ? clampTrailField(redactSecretsFromText(subPromptRaw.trim()))
+                : ''
             const subSummary =
-              (typeof subPromptRaw === 'string' && subPromptRaw.trim()
-                ? summarizeThinkingText(redactSecretsFromText(subPromptRaw), 140)
+              (subFullPrompt
+                ? summarizeThinkingText(subFullPrompt, SUBAGENT_PROMPT_PREVIEW_MAX_CHARS)
                 : '') || summary
             return {
               key: `${role}:${idx}`,
@@ -3354,6 +3382,7 @@ export function extractAntigravityTrailFromTranscript(
               status: 'running',
               ...(model && model !== 'inherit' ? { model } : {}),
               summary: subSummary,
+              ...(subFullPrompt ? { prompt: subFullPrompt } : {}),
             }
           })
           const firstRole = children[0]?.agent || 'subagent'
@@ -3367,6 +3396,7 @@ export function extractAntigravityTrailFromTranscript(
             children,
             role: firstRole,
             action: summary,
+            ...(fullPrompt ? { prompt: fullPrompt } : {}),
             ...(occurredAt ? { occurredAt } : {}),
             step_index: step.step_index ?? null,
           })
@@ -3633,6 +3663,84 @@ export async function streamTurnTrailIfChanged(
   }
 
   let res
+  const parseRefusalPayload = (raw) => {
+    if (!raw) return null
+    const fromText = (text) => {
+      if (typeof text !== 'string') return null
+      const trimmed = text.trim()
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+        } catch {
+          /* fall through */
+        }
+      }
+      return trimmed ? { message: trimmed } : null
+    }
+    if (raw instanceof Error) {
+      const structured =
+        (raw.details && typeof raw.details === 'object' ? raw.details : null) ||
+        (raw.payload && typeof raw.payload === 'object' ? raw.payload : null) ||
+        (raw.result && typeof raw.result === 'object' ? raw.result : null) ||
+        fromText(raw.message)
+      return structured || { message: String(raw.message || raw) }
+    }
+    if (typeof raw === 'object') {
+      const container = raw.result && typeof raw.result === 'object' ? raw.result : raw
+      if (Array.isArray(container.content)) {
+        for (const block of container.content) {
+          if (block && typeof block.text === 'string') {
+            const parsed = fromText(block.text)
+            if (parsed) return parsed
+          }
+        }
+      }
+      const { isError: _isErr, content: _content, ...rest } = container
+      if (Object.keys(rest).length > 0) return rest
+    }
+    return fromText(String(raw))
+  }
+  const refusalReturn = (raw) => {
+    const refusal = parseRefusalPayload(raw)
+    const delivery = refusal?.delivery && typeof refusal.delivery === 'object' ? refusal.delivery : null
+    const outcome =
+      typeof refusal?.outcome === 'string'
+        ? refusal.outcome
+        : typeof delivery?.outcome === 'string'
+          ? delivery.outcome
+          : typeof delivery?.status === 'string'
+            ? delivery.status
+            : undefined
+    const terminal =
+      typeof refusal?.terminal === 'boolean'
+        ? refusal.terminal
+        : typeof delivery?.terminal === 'boolean'
+          ? delivery.terminal
+          : undefined
+    const retryable =
+      typeof refusal?.retryable === 'boolean'
+        ? refusal.retryable
+        : typeof delivery?.retryable === 'boolean'
+          ? delivery.retryable
+          : undefined
+    const awaitingInput =
+      typeof refusal?.awaiting_input === 'boolean'
+        ? refusal.awaiting_input
+        : typeof delivery?.awaiting_input === 'boolean'
+          ? delivery.awaiting_input
+          : undefined
+    return {
+      streamed: false,
+      reason: 'server_refused',
+      ...(refusal ? { refusal } : {}),
+      ...(delivery ? { delivery } : {}),
+      ...(outcome !== undefined ? { outcome } : {}),
+      ...(terminal !== undefined ? { terminal } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+      ...(awaitingInput !== undefined ? { awaiting_input: awaitingInput } : {}),
+    }
+  }
   try {
     res = await call({
       mcpUrl,
@@ -3640,11 +3748,11 @@ export async function streamTurnTrailIfChanged(
       name: 'post_session_message',
       arguments: postArgs,
     })
-  } catch {
-    return { streamed: false, reason: 'server_refused' }
+  } catch (err) {
+    return refusalReturn(err)
   }
   if (res?.isError === true || res?.result?.isError === true) {
-    return { streamed: false, reason: 'server_refused' }
+    return refusalReturn(res)
   }
 
   try {
@@ -4326,13 +4434,18 @@ export async function handleMirrorTurn(
         markerExtra.lastStepIndex = latestStep.step_index
       }
       activeTurnMarker = writeTurnMarker(connectionId, markerExtra, connectionsDir)
-      const activeSubject = workSubjectFromMarker(activeTurnMarker, {
+      const activeSubject = wireWorkSubjectFromMarker(activeTurnMarker, {
         localTurn: state.local_turn,
       })
+      // Never call non-command `report_pickup({ work_subject })` during a mid-wait
+      // pause (`activeTurnMarker.heldParent`), because the parked parent room-command
+      // or local attempt is still working on the server and a non-command pickup
+      // would overwrite its subject (decisions 6459a009 & a2d9f38f).
       if (
         connectionId &&
         !fromAPerson &&
         !isBgContinuation &&
+        !activeTurnMarker?.heldParent &&
         isNonCommandWorkSubject(activeSubject) &&
         activeSubject.kind !== 'terminal'
       ) {
@@ -4798,7 +4911,7 @@ export async function handleMirrorTurn(
 
     if (connectionId) {
       const liveMarker = activeTurnMarker || readTurnMarker(connectionId, connectionsDir)
-      const liveSubject = workSubjectFromMarker(liveMarker, { localTurn: state.local_turn })
+      const liveSubject = wireWorkSubjectFromMarker(liveMarker, { localTurn: state.local_turn })
       const liveProgress = turnProgressMarker(liveMarker, {
         ownedCount: liveMarker ? readOwnedLines(connectionId, liveMarker, connectionsDir).length : 0,
         localTurn: state.local_turn,
