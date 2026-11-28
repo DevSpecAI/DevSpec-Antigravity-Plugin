@@ -1858,7 +1858,7 @@ export function openPushChannel({
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity transcript.jsonl Trail Extraction (`work_trail` & `trail_events`)
+// Antigravity transcript.jsonl Trail Extraction (structured `trail_events` only)
 // ---------------------------------------------------------------------------
 
 export {
@@ -1872,8 +1872,10 @@ export {
  * Helper retained for unit tests (`devspec-remote-poll.test.mjs`).
  * NOTE: Not called inside the 2s poller loop so that turns that end without an
  * explicit `post_session_message` never leave an empty `phase: 'trail'` streaming
- * row on the server that gets sealed as `"No response"`. Instead, `work_trail` and
- * `trail_events` are attached directly to the final `post_session_message` call.
+ * row on the server that gets sealed as `"No response"`. Instead, `trail_events` are
+ * attached directly to the final `post_session_message` call. A trail update carries
+ * only the structured `trail_events` Activity is built from, never a `message` text
+ * copy of the list.
  */
 export async function streamTurnTrailIfChanged({
   transcriptPath,
@@ -1886,7 +1888,7 @@ export async function streamTurnTrailIfChanged({
   callMcp = mcpToolsCall,
 } = {}) {
   if (!transcriptPath || !sessionId || !connectionId || !fs.existsSync(transcriptPath)) {
-    return { posted: false, signature: prevSignature, events: [], markdown: '' }
+    return { posted: false, signature: prevSignature, events: [] }
   }
   if (fs.existsSync(explicitReplyMarkerPath(connectionId))) {
     return {
@@ -1894,16 +1896,15 @@ export async function streamTurnTrailIfChanged({
       skipped: 'reply_already_posted',
       signature: prevSignature,
       events: [],
-      markdown: '',
     }
   }
   let raw = ''
   try {
     raw = fs.readFileSync(transcriptPath, 'utf8')
   } catch {
-    return { posted: false, signature: prevSignature, events: [], markdown: '' }
+    return { posted: false, signature: prevSignature, events: [] }
   }
-  const { events, markdown, signature, replyPosted } = extractAntigravityTrailFromTranscript(raw, {
+  const { events, signature, replyPosted } = extractAntigravityTrailFromTranscript(raw, {
     sinceMs,
   })
   if (replyPosted) {
@@ -1912,11 +1913,10 @@ export async function streamTurnTrailIfChanged({
       skipped: 'reply_already_posted',
       signature: prevSignature,
       events,
-      markdown,
     }
   }
-  if (events.length === 0 || !markdown || signature === prevSignature) {
-    return { posted: false, signature: prevSignature, events, markdown }
+  if (events.length === 0 || signature === prevSignature) {
+    return { posted: false, signature: prevSignature, events }
   }
   let res
   try {
@@ -1928,7 +1928,6 @@ export async function streamTurnTrailIfChanged({
         session_id: sessionId,
         connection_id: connectionId,
         phase: 'trail',
-        message: markdown,
         trail_events: events,
       },
       timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
@@ -1940,7 +1939,6 @@ export async function streamTurnTrailIfChanged({
       refusal: extractThrownTrailRefusal(err, [token]),
       signature: prevSignature,
       events,
-      markdown,
     }
   }
   const outcome = parseTrailPostOutcome(res, [token])
@@ -1951,10 +1949,9 @@ export async function streamTurnTrailIfChanged({
       refusal: outcome.refusal,
       signature: prevSignature,
       events,
-      markdown,
     }
   }
-  return { posted: true, signature, events, markdown }
+  return { posted: true, signature, events }
 }
 
 async function main() {

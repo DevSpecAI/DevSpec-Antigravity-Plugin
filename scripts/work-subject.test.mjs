@@ -792,9 +792,11 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       }),
     ].join('\n')
 
-    const { events, markdown } = extractAntigravityTrailFromTranscript(transcript, {
+    const extracted = extractAntigravityTrailFromTranscript(transcript, {
       sinceMs: Date.parse('2026-11-28T18:00:00.000Z'),
     })
+    const { events } = extracted
+    assert.equal('markdown' in extracted, false, 'no text copy of the Activity list is built')
 
     const toolEvents = events.filter((e) => e.kind === 'tool')
     assert.deepEqual(
@@ -826,10 +828,9 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         summary: 'Delegated subagent work',
       },
     ])
-    assert.match(markdown, /`invoke_subagent` — `Codebase Auditor`/)
-    assert.match(markdown, /`read` — `\/repo\/a\.ts:10-40`/)
-    assert.match(markdown, /`edit` — `\/repo\/a\.ts`/)
-    assert.match(markdown, /`write` — `\/repo\/b\.ts`/)
+    assert.equal(subEvent.name, 'invoke_subagent')
+    assert.equal(JSON.stringify(events).includes('private details'), false, 'summarized commands keep their operands out of every event')
+    assert.equal(JSON.stringify(events).includes('Inspecting files and delegating verification.'), false)
 
     // Single-subagent launchedAntigravityBackgroundWork also preserves Role as label
     const bg = launchedAntigravityBackgroundWork(
@@ -880,6 +881,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.equal(posted.length, 1)
       assert.equal(posted[0].arguments.phase, 'trail')
       assert.equal(posted[0].arguments.work_trail, undefined, 'must not send raw work_trail')
+      assert.equal('message' in posted[0].arguments, false, 'must not send a text copy of the Activity list')
       assert.equal(JSON.stringify(posted[0]).includes('SYNTHETIC_AGY_THINKING_MARKER'), false, 'must never transmit model thinking')
       assert.equal(posted[0].arguments.trail_events.some((e) => e.kind === 'thinking'), false)
       assert.ok(Array.isArray(posted[0].arguments.trail_events) && posted[0].arguments.trail_events.length > 0)

@@ -401,8 +401,10 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
   //    record the explicit reply marker, stamp local-turn unbound flags when answering
   //    a local terminal prompt, stamp live mechanical telemetry (`agent_stats` and
   //    `model`) so LLM-guessed model names never override the host-reported model,
-  //    and automatically attach `work_trail` + `trail_events` from the current turn's
-  //    Antigravity transcript if not already supplied.
+  //    and automatically attach `trail_events` from the current turn's Antigravity
+  //    transcript if not already supplied. Only those structured steps are attached:
+  //    a reply never carries a text copy of the Activity list, so a `work_trail` the
+  //    model wrote itself is dropped (DevSpec builds Activity from `trail_events`).
   if (
     verb === 'post_session_message' &&
     !noticeReply &&
@@ -453,6 +455,10 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
           }
         }
       }
+    }
+    if (next.work_trail !== undefined) {
+      next = { ...next }
+      delete next.work_trail
     }
     if (!next.trail_events) {
       const tPath =
@@ -537,9 +543,8 @@ function largestFitting(total, fits) {
  * Fit an attached trail into the hook's one line, without cutting any single step.
  * Oldest events go first: the server merges trail events by seq and keeps the ones it
  * already holds for this turn (streamed while the turn ran), so leaving them out of
- * this reply loses nothing it has. Only if no event fits does the markdown give way,
- * from its oldest steps, with a note saying how many were left out; only if even one
- * line cannot fit is the trail left off this reply.
+ * this reply loses nothing it has. If not even one event fits, the reply goes without
+ * `trail_events`.
  */
 export function fitTrailToHookLine(args, wrapArgs = (value) => value, limit = HOOK_STDOUT_LIMIT_BYTES) {
   const fits = (candidate) => hookLineBytes(wrapArgs(candidate)) < limit
@@ -551,25 +556,7 @@ export function fitTrailToHookLine(args, wrapArgs = (value) => value, limit = HO
     else delete candidate.trail_events
     return candidate
   }
-  const keptEvents = largestFitting(events.length, (kept) => fits(withEvents(kept)))
-  if (keptEvents > 0 || fits(withEvents(0))) return withEvents(keptEvents)
-
-  const base = withEvents(0)
-  const lines = String(args.work_trail || '').split('\n')
-  const withLines = (kept) => {
-    const candidate = { ...base }
-    const left = lines.length - kept
-    candidate.work_trail = [
-      `> … ${left} earlier ${left === 1 ? 'step' : 'steps'} not shown here (Antigravity limits how much a hook can pass on; every step remains in the Antigravity conversation)`,
-      ...lines.slice(left),
-    ].join('\n')
-    return candidate
-  }
-  const keptLines = largestFitting(lines.length - 1, (kept) => fits(withLines(kept)))
-  if (keptLines > 0) return withLines(keptLines)
-  const bare = { ...base }
-  delete bare.work_trail
-  return bare
+  return withEvents(largestFitting(events.length, (kept) => fits(withEvents(kept))))
 }
 
 export async function runDevspecToolInput(raw = '', options = {}) {

@@ -1152,39 +1152,34 @@ describe('Wandering Otter zombie & Working status regression guards (item bbf7b6
     const thinking = (seq, chars) => ({ seq, kind: 'thinking', label: `Step ${seq}`, text: `t${seq} `.padEnd(chars, 'x') })
 
     it('passes a trail that fits through untouched, long steps included', () => {
-      const args = { message: 'Done.', work_trail: '> 💭 Step 1', trail_events: [thinking(1, 3_000)] }
+      const args = { message: 'Done.', trail_events: [thinking(1, 3_000)] }
       assert.deepEqual(fitTrailToHookLine(args), args)
     })
 
     it('leaves out the oldest whole events first and never cuts a step', () => {
       const events = Array.from({ length: 80 }, (_, idx) => thinking(idx + 1, 3_500))
-      const args = { message: 'Done.', work_trail: '> 💭 summary', trail_events: events }
+      const args = { message: 'Done.', trail_events: events }
       const fitted = fitTrailToHookLine(args)
       assert.ok(lineBytes(fitted) < HOOK_STDOUT_LIMIT_BYTES)
       assert.ok(fitted.trail_events.length > 0 && fitted.trail_events.length < events.length)
       assert.equal(fitted.trail_events.at(-1).seq, 80, 'the newest step is kept')
       for (const event of fitted.trail_events) assert.deepEqual(event, events[event.seq - 1])
-      assert.equal(fitted.work_trail, '> 💭 summary')
       assert.equal(fitted.message, 'Done.')
     })
 
     it('measures the line as written, including a stringified Arguments wrapper', () => {
       const wrap = (value) => ({ ServerName: 'devspec', ToolName: 'post_session_message', Arguments: JSON.stringify(value) })
       const events = Array.from({ length: 60 }, (_, idx) => thinking(idx + 1, 2_000))
-      const fitted = fitTrailToHookLine({ message: 'Done.', trail_events: events, work_trail: 'x' }, wrap)
+      const fitted = fitTrailToHookLine({ message: 'Done.', trail_events: events }, wrap)
       assert.ok(lineBytes(fitted, wrap) < HOOK_STDOUT_LIMIT_BYTES)
     })
 
-    it('shortens the markdown from its oldest steps, saying how many, when no event fits', () => {
+    it('sends the reply without trail_events when not even one event fits, and never adds a text trail', () => {
       const events = [thinking(1, 70_000)]
-      const markdown = Array.from({ length: 2_000 }, (_, idx) => `> 💭 Step ${idx + 1} ${'y'.repeat(60)}`).join('\n')
-      const fitted = fitTrailToHookLine({ message: 'Done.', work_trail: markdown, trail_events: events })
+      const fitted = fitTrailToHookLine({ message: 'Done.', complete_turn: true, trail_events: events })
       assert.ok(lineBytes(fitted) < HOOK_STDOUT_LIMIT_BYTES)
-      assert.equal(fitted.trail_events, undefined)
-      const [note, ...kept] = fitted.work_trail.split('\n')
-      assert.match(note, /^> … \d+ earlier steps not shown here/)
-      assert.equal(Number(note.match(/\d+/)[0]) + kept.length, 2_000)
-      assert.equal(kept.at(-1), markdown.split('\n').at(-1))
+      assert.deepEqual(fitted, { message: 'Done.', complete_turn: true })
+      assert.equal('work_trail' in fitted, false)
     })
   })
 

@@ -127,13 +127,6 @@ function clampTrailField(text) {
   return value.length > TRAIL_FIELD_MAX_CHARS ? `${value.slice(0, TRAIL_FIELD_MAX_CHARS - 1)}…` : value
 }
 
-/**
- * Each tool call is one line of the trail's markdown list, with a short excerpt of
- * its arguments so the line can be scanned; the call's full arguments travel in its
- * trail event. A longer excerpt ends with a visible ellipsis.
- */
-const TRAIL_LINE_ARGS_CHARS = 140
-
 // Turn marker — the connected agent is the SOLE authority for the "working" state.
 // PreInvocation / UserPromptSubmit (turn start) writes it; Stop (turn end) clears it.
 // The long-lived poller reads it (by connection_id) to re-assert busy on heartbeats
@@ -3210,9 +3203,10 @@ function loadFullTranscriptTruncatedSteps(transcriptPath, fullTranscriptText, ne
 }
 
 /**
- * Extract structured trail events and cumulative Markdown from an Antigravity
- * `transcript.jsonl` raw string for the active turn (Pi-style `work_trail` and
- * `@devspec/core/messages/trail-events` schema without command obfuscation).
+ * Extract the active turn's structured trail events from an Antigravity
+ * `transcript.jsonl` raw string (`@devspec/core/messages/trail-events` schema,
+ * without command obfuscation). DevSpec builds Activity only from these events, so
+ * no text copy of the list is built or sent.
  */
 export function extractAntigravityTrailFromTranscript(
   rawText,
@@ -3233,8 +3227,6 @@ export function extractAntigravityTrailFromTranscript(
         : null
 
   const events = []
-  const bullets = []
-  const domainBulletMeta = new Map()
   const titleById = new Map()
   let pendingCreatedDomainEvent = null
   let seq = 0
@@ -3401,8 +3393,6 @@ export function extractAntigravityTrailFromTranscript(
             ...(occurredAt ? { occurredAt } : {}),
             step_index: step.step_index ?? null,
           })
-          const rolesLabel = children.map((c) => c.agent).join(', ')
-          bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
           continue
         }
       }
@@ -3432,10 +3422,6 @@ export function extractAntigravityTrailFromTranscript(
           step_index: step.step_index ?? null,
         }
         events.push(domainEvent)
-        const bulletIdx = bullets.length
-        const argBit = domainEvent.title ? ` — \`${domainEvent.title}\`` : ''
-        bullets.push(`✓ \`${domainInfo.verb}\`${argBit} → ${action}`)
-        domainBulletMeta.set(domainEvent, { bulletIdx, verb: domainInfo.verb, action })
         if (
           domainInfo.verb === 'create_task' ||
           domainInfo.verb === 'record_memory' ||
@@ -3461,10 +3447,6 @@ export function extractAntigravityTrailFromTranscript(
         ...(occurredAt ? { occurredAt } : {}),
         step_index: step.step_index ?? null,
       })
-      const oneLine = argsText ? argsText.replace(/\s+/g, ' ') : ''
-      const excerpt = oneLine.length > TRAIL_LINE_ARGS_CHARS ? `${oneLine.slice(0, TRAIL_LINE_ARGS_CHARS - 1)}…` : oneLine
-      const shortArgs = excerpt ? ` — \`${excerpt}\`` : ''
-      bullets.push(`✓ \`${canonicalName}\`${shortArgs} → ${action}`)
     }
   }
 
@@ -3509,17 +3491,12 @@ export function extractAntigravityTrailFromTranscript(
     if (!ev.title && ev.id && titleById.has(ev.id)) {
       ev.title = titleById.get(ev.id)
     }
-    const meta = domainBulletMeta.get(ev)
-    if (meta && ev.title) {
-      bullets[meta.bulletIdx] = `✓ \`${meta.verb}\` — \`${ev.title}\` → ${meta.action}`
-    }
   }
 
-  const markdown = bullets.join('\n')
   const signature = JSON.stringify(
     events.map((e) => [e.seq, e.kind, e.name || e.text || e.role, e.args || e.title || e.action]),
   )
-  return { events, markdown, signature, replyPosted }
+  return { events, signature, replyPosted }
 }
 
 function asPlainRecord(value) {
@@ -3628,8 +3605,9 @@ function recordTrailRefusalState(connectionId, connectionsDir, { startedAt, now,
  * Stream a throttled mid-turn `phase: 'trail'` update from `PostToolUse` while
  * `.turn` is active and before `.explicit-reply` is set.
  *
- * Matches Pi's live work-trail UX without background-poller race conditions or
- * orphaned `"No response"` bubbles.
+ * Keeps the room's Activity live without background-poller race conditions or
+ * orphaned `"No response"` bubbles. The update carries only the structured
+ * `trail_events` Activity is built from: no `message`, so no text copy of the list.
  */
 export async function streamTurnTrailIfChanged(
   state,
@@ -3701,8 +3679,7 @@ export async function streamTurnTrailIfChanged(
   if (trail.replyPosted) {
     return { streamed: false, reason: 'reply_posted_in_transcript' }
   }
-  const trailMessage = String(trail.markdown || '').trim()
-  if (!trailMessage || trail.events.length === 0) {
+  if (trail.events.length === 0) {
     return { streamed: false, reason: 'empty_trail' }
   }
 
@@ -3732,7 +3709,6 @@ export async function streamTurnTrailIfChanged(
     ...(state.session_id ? { session_id: state.session_id } : {}),
     agent_name: AGENT_NAME,
     phase: 'trail',
-    message: trailMessage,
     trail_events: trail.events,
     ...(isLocalMirroredTurn ? { command_turn_unbound: true, local_turn: true } : {}),
     ...(telemetry?.model?.id
@@ -4713,8 +4689,9 @@ export async function handleMirrorTurn(
       // Session fallback reply: if this turn ran on an attached session (either a remote wake
       // OR a local terminal prompt mirrored to the session) and the agent ended the turn
       // without calling post_session_message, extract the assistant's final response +
-      // work_trail from the transcript and post it so the session room never misses the reply
-      // or leaves an open streaming trail bubble as "No response".
+      // the turn's structured trail_events from the transcript and post them so the session
+      // room never misses the reply or leaves an open streaming trail bubble as "No response".
+      // The reply carries no text copy of the Activity list (no work_trail).
       const isAutomationTurn =
         workSubjectFromMarker(marker, { localTurn: state?.local_turn })?.kind === 'automation_run'
       const isRemoteTurn = Boolean(marker?.remoteTurn || parsedHookInput?.remote_turn === true)
@@ -4789,7 +4766,7 @@ export async function handleMirrorTurn(
         !isUnboundBgContinuation &&
         (isRemoteTurn || isLocalMirroredTurn || hadStreamedTrail)
       ) {
-        let trail = { markdown: '', events: [] }
+        let trail = { events: [] }
         if (effectiveTranscriptPath && fs.existsSync(effectiveTranscriptPath)) {
           try {
             trail = extractAntigravityTrailFromTranscript(

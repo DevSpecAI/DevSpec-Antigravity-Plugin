@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.12
+
+- **Activity updates and replies carry only structured steps.** Live Activity updates and your agent's replies no longer send DevSpec a text copy of the Activity list (`work_trail`, or a `message` on a live update): only the structured steps Activity is built from travel, so nothing is sent just to go unshown. A `work_trail` the agent writes itself is dropped before the reply goes out, and a reply too long for Antigravity's hook line now sheds its oldest steps and, if none fit, goes without them rather than falling back to text.
+- Requires a DevSpec server that accepts Activity-only updates (a live update with no `message`).
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.11
 
 - **DevSpec now shows live working state and what your agent is working on for every kind of wake.** When your agent is woken by a DevSpec notice (such as a broken pull-request requirement or unlinked commit review), a check job, an automation run, a room command, or a prompt typed in the terminal, the plugin now reports its exact active subject and advancing progress on live updates, keepalives, and pickups — without ever starting a room message waiting behind it. When the turn finishes, it clears the active subject cleanly on the live idle beat.

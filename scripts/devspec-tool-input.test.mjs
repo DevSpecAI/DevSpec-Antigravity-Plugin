@@ -249,6 +249,52 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
     }
   })
 
+  it('strips a work_trail the model passed itself on an explicit reply, keeping only structured trail_events', () => {
+    const fx = makeFixture()
+    try {
+      const transcriptPath = path.join(fx.home, 'transcript.jsonl')
+      fs.writeFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-28T10:00:01.000Z',
+          tool_calls: [{ name: 'view_file', args: { AbsolutePath: '/tmp/room.json', toolAction: 'Reading room state' } }],
+        }) + '\n',
+      )
+
+      const res = prepareDevspecToolInput(
+        {
+          conversationId: CONV_ID,
+          transcriptPath,
+          tool_name: 'call_mcp_tool',
+          tool_input: {
+            ServerName: 'devspec',
+            ToolName: 'post_session_message',
+            Arguments: {
+              message: 'Done.',
+              complete_turn: true,
+              work_trail: '✓ `read` — `/tmp/room.json` → Reading room state',
+            },
+          },
+        },
+        { home: fx.home, env: {} },
+      )
+
+      assert.equal(res.decision, 'allow')
+      const sent = res.overwrite.Arguments
+      assert.equal('work_trail' in sent, false, 'a reply never forwards a text copy of the Activity list')
+      assert.equal(sent.message, 'Done.')
+      assert.equal(sent.complete_turn, true)
+      assert.deepEqual(
+        sent.trail_events.map((e) => [e.kind, e.name, e.args]),
+        [['tool', 'read', '/tmp/room.json']],
+      )
+    } finally {
+      fx.cleanup()
+    }
+  })
+
   it('strips invalid provenance_ref on post_session_message, stamps local_turn + command_turn_unbound on local terminal turns, and stamps request_ref from typed_prompt onto supersede_memory', () => {
     const fx = makeFixture()
     try {

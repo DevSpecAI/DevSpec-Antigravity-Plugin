@@ -457,7 +457,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('posts a fallback post_session_message with work_trail on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
+  it('posts a fallback post_session_message with trail_events (no work_trail) on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fallback-reply-'))
     try {
       const connId = '44444444-5555-4666-8777-888888888888'
@@ -818,14 +818,15 @@ describe('Antigravity native hook payload & transcript handling', () => {
       // 1 bash tool + 1 domain (claim_work_item) + 1 subagent = 3 Activity events (thinking retired, decision 0c496777)
       assert.equal(extracted.events.length, 3)
       assert.equal(extracted.events.some((e) => e.kind === 'thinking'), false)
-      assert.equal(extracted.markdown.includes('First paragraph of reasoning'), false)
+      assert.equal('markdown' in extracted, false, 'no text copy of the Activity list is built')
+      assert.equal(JSON.stringify(extracted.events).includes('First paragraph of reasoning'), false)
 
       const bashEv = extracted.events[0]
       assert.equal(bashEv.kind, 'tool')
       assert.equal(bashEv.name, 'bash')
       assert.equal(bashEv.status, 'ok')
-      // Command is NOT obfuscated, only the secret token is redacted
-      assert.equal(bashEv.args, 'git status --short && echo [REDACTED]')
+      // A shell call is summarized to its leading command (no raw operands sent)
+      assert.equal(bashEv.args, 'git status')
       assert.equal(bashEv.result, 'Checking git status')
 
       const domainEv = extracted.events[1]
@@ -844,7 +845,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(subEv.children[0].agent, 'Test Runner')
       assert.equal(subEv.children[0].status, 'running')
 
-      assert.match(extracted.markdown, /git status --short && echo \[REDACTED\]/)
+      assert.equal(JSON.stringify(extracted.events).includes('dvs_secret123456789'), false, 'the token is redacted from every event')
 
       // Stream mid-turn trail via streamTurnTrailIfChanged
       writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
@@ -862,7 +863,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].name, 'post_session_message')
       assert.equal(calls[0].arguments.phase, 'trail')
-      assert.equal(calls[0].arguments.message, extracted.markdown)
+      assert.equal('message' in calls[0].arguments, false, 'a live Activity update carries no text copy')
+      assert.equal('work_trail' in calls[0].arguments, false)
       assert.equal(calls[0].arguments.trail_events.length, 3)
 
       // Immediate second call with unchanged transcript is skipped
@@ -929,6 +931,70 @@ describe('Antigravity native hook payload & transcript handling', () => {
       })
       assert.equal(sessionlessLocalStream.streamed, false)
       assert.equal(sessionlessLocalStream.reason, 'not_attached')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('posts a live Activity update with only structured trail_events: no message and no work_trail text copy', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trail-no-text-'))
+    try {
+      const connId = '12121212-3434-4565-8787-909090909090'
+      const sessId = '23232323-4545-4676-8989-010101010101'
+      const transcriptPath = path.join(tmpDir, 'transcript.jsonl')
+      const state = {
+        enabled: true,
+        connection_id: connId,
+        session_id: sessId,
+        local_id: 'conv-trail-no-text',
+        agent_name: 'Antigravity',
+        token: 'dvs_test_tok',
+        mcp_url: 'https://api.devspec.ai/api/mcp',
+        transcript_path: transcriptPath,
+      }
+      fs.writeFileSync(path.join(tmpDir, `${connId}.json`), JSON.stringify(state))
+      const startedAt = Date.parse('2026-11-28T10:00:00.000Z')
+      fs.writeFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-28T10:00:01.000Z',
+          tool_calls: [
+            { name: 'default_api:read_file', args: { Path: '/repo/a.ts', toolAction: 'Reading a.ts' } },
+            { name: 'default_api:run_command', args: { CommandLine: 'npm test', toolAction: 'Running tests' } },
+          ],
+        }) + '\n',
+      )
+      writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
+
+      const calls = []
+      const res = await streamTurnTrailIfChanged(state, {
+        connectionsDir: tmpDir,
+        home: tmpDir,
+        call: async (req) => {
+          calls.push(req)
+          return { ok: true }
+        },
+      })
+      assert.equal(res.streamed, true)
+      assert.equal(calls.length, 1)
+      const args = calls[0].arguments
+      assert.equal(calls[0].name, 'post_session_message')
+      assert.equal(args.phase, 'trail')
+      assert.equal('message' in args, false, 'an Activity update never sends a text copy of the list')
+      assert.equal('work_trail' in args, false)
+      assert.deepEqual(
+        Object.keys(args).sort(),
+        ['agent_name', 'connection_id', 'phase', 'session_id', 'trail_events'],
+      )
+      assert.deepEqual(
+        args.trail_events.map((e) => [e.kind, e.name, e.args]),
+        [
+          ['tool', 'read', '/repo/a.ts'],
+          ['tool', 'bash', 'npm test'],
+        ],
+      )
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -1019,7 +1085,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(trailPosts[0].arguments.session_id, undefined)
       assert.equal(trailPosts[0].arguments.phase, 'trail')
       assert.equal(trailPosts[0].arguments.work_trail, undefined)
-      assert.match(trailPosts[0].arguments.message, /git status --porcelain/)
+      assert.equal('message' in trailPosts[0].arguments, false)
+      assert.deepEqual(
+        trailPosts[0].arguments.trail_events.map((e) => [e.kind, e.name, e.args]),
+        [['tool', 'bash', 'git status']],
+      )
 
       // 3. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
       calls.length = 0
@@ -1289,9 +1359,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
       }),
     ].join('\n')
 
-    const { events, markdown } = extractAntigravityTrailFromTranscript(lines, {
+    const extracted = extractAntigravityTrailFromTranscript(lines, {
       stopAtReply: false,
     })
+    const { events } = extracted
+    assert.equal('markdown' in extracted, false)
     assert.equal(events.length, 3)
     assert.deepEqual(
       events.map((e) => ({ domain: e.domain, action: e.action, id: e.id, title: e.title })),
@@ -1301,10 +1373,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { domain: 'implementation', action: 'recorded', id: taskId, title: taskTitle },
       ],
     )
-    assert.ok(!markdown.includes('feat/unify-pending-memory-view-5773f417'))
-    assert.ok(markdown.includes(`\`create_task\` — \`${taskTitle}\``))
-    assert.ok(markdown.includes(`\`claim_work_item\` — \`${taskTitle}\``))
-    assert.ok(markdown.includes(`\`record_implementation\` — \`${taskTitle}\``))
+    assert.ok(!JSON.stringify(events).includes('feat/unify-pending-memory-view-5773f417'))
+    assert.deepEqual(
+      events.map((e) => e.name),
+      ['create_task', 'claim_work_item', 'record_implementation'],
+    )
   })
 
   it('does not mistake read_file outputs containing "parentTaskId" after an earlier run_command step for a background command launch', async () => {
@@ -2096,7 +2169,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
         },
       )
       assert.equal(trailCalls.length, 1)
-      const trailMsg = String(trailCalls[0].arguments.message)
+      assert.equal('message' in trailCalls[0].arguments, false)
+      const trailMsg = JSON.stringify(trailCalls[0].arguments.trail_events)
       assert.ok(trailMsg.includes('before-pause.ts'))
       assert.ok(trailMsg.includes('after-resume.ts'))
       assert.equal(trailMsg.includes('Check Reviewer'), false)
@@ -2486,8 +2560,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(readTurnMarker(connId, connectionsDir)?.heldParent, null)
       const trailPost = calls.find((c) => c.name === 'post_session_message')
       assert.ok(trailPost, 'expected resumed parent trail to stream')
-      assert.ok(String(trailPost.arguments.message).includes('resumed-parent.ts'))
-      assert.equal(String(trailPost.arguments.message).includes('batch2-check-file.ts'), false)
+      assert.equal('message' in trailPost.arguments, false)
+      assert.ok(JSON.stringify(trailPost.arguments.trail_events).includes('resumed-parent.ts'))
+      assert.equal(JSON.stringify(trailPost.arguments.trail_events).includes('batch2-check-file.ts'), false)
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
@@ -3194,7 +3269,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('excludes pause steps from explicit post_session_message work_trail attached by PreToolUse (02f4ce2b, a2d9f38f)', async () => {
+  it('excludes pause steps from explicit post_session_message trail_events attached by PreToolUse (02f4ce2b, a2d9f38f)', async () => {
     const { prepareDevspecToolInput } = await import('./devspec-tool-input.mjs')
     const { writeLocalBond } = await import('./remote-control-state.mjs')
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-explicit-trail-exclude-'))

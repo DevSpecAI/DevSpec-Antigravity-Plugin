@@ -940,18 +940,23 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
   ].join('\n')
 
   it('extracts toolAction/toolSummary and subagent invocations while dropping model thinking (decision 0c496777)', () => {
-    const { events, markdown } = extractAntigravityTrailFromTranscript(sampleTranscript, {
+    const extracted = extractAntigravityTrailFromTranscript(sampleTranscript, {
       sinceIso: '2026-10-13T22:00:01.000Z',
     })
+    const { events } = extracted
+    assert.equal('markdown' in extracted, false, 'no text copy of the Activity list is built')
     assert.equal(events.length, 2)
     assert.equal(events.some((e) => e.kind === 'thinking'), false)
     assert.equal(events[0].kind, 'tool')
     assert.equal(events[0].action, 'Viewing devspec-remote-poll.mjs')
     assert.equal(events[1].kind, 'subagent')
     assert.equal(events[1].role, 'Plugin Architecture Researcher')
-    assert.equal(markdown.includes('Let us inspect the remote poller script'), false)
-    assert.match(markdown, /✓ `read` — `\/tmp\/foo\.mjs` → Viewing devspec-remote-poll\.mjs/)
-    assert.match(markdown, /✓ `invoke_subagent` — `Plugin Architecture Researcher`/)
+    assert.equal(JSON.stringify(events).includes('Let us inspect the remote poller script'), false)
+    assert.equal(events[0].name, 'read')
+    assert.equal(events[0].args, '/tmp/foo.mjs')
+    assert.equal(events[0].result, 'Viewing devspec-remote-poll.mjs')
+    assert.equal(events[1].name, 'invoke_subagent')
+    assert.equal(events[1].children[0].agent, 'Plugin Architecture Researcher')
   })
 
   it('posts debounced phase: trail updates via post_session_message only when changed', async () => {
@@ -978,6 +983,9 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     assert.equal(calls[0].arguments.phase, 'trail')
     assert.equal(calls[0].arguments.connection_id, ME)
     assert.equal(calls[0].arguments.trail_events.length, 2)
+    assert.equal('message' in calls[0].arguments, false, 'a trail update carries no text copy')
+    assert.equal('work_trail' in calls[0].arguments, false)
+    assert.equal('markdown' in first, false)
 
     // Calling again with the same signature does not re-post
     const second = await streamTurnTrailIfChanged({
