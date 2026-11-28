@@ -2221,7 +2221,7 @@ async function main() {
           ...questionEventStartVersion(event),
           ...continuationIdentity(event),
         },
-        timeoutMs: 15_000,
+        timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
     } catch (e) {
       process.stderr.write(
