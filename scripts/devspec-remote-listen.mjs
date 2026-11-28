@@ -56,7 +56,7 @@ import {
 import { ensurePrivateDir, writePrivateText } from './private-state.mjs'
 import { recordDeliveredBatchRequests, setCurrentRequest, UNSTATED } from './requests.mjs'
 import { commandPickupIdentity, commandTurnsFromEntry } from './turn-completion.mjs'
-import { nonCommandWorkSubjectFromEntry } from './work-subject.mjs'
+import { nonCommandWorkSubjectFromEntry, TURN_ACTIVITY_REQUEST_TIMEOUT_MS } from './work-subject.mjs'
 import { autoConnectAtStartup, connectAtStartupEnabled } from './session-start.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
@@ -989,7 +989,7 @@ export async function processListenerInboxTick(
             : {}),
           name: 'report_pickup',
           arguments: pickupArgs,
-          timeoutMs: 5_000,
+          timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
         }).catch(() => {})
       }
     }

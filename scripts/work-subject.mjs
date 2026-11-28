@@ -34,8 +34,9 @@ export const TURN_STALENESS_CUTOFF_MS = 24 * 60 * 60 * 1000
 /**
  * Shared HTTP request timeout for mechanical working-state lifecycle calls
  * (`report_pickup`, `report_keepalive`, `report_complete`) and live trail posts
- * across both the poller (`devspec-remote-poll.mjs`) and turn hooks
- * (`mirror-turn.mjs`) (decision 91d7b47c / requirement 3c5147a7, item 2145bd84).
+ * across the poller (`devspec-remote-poll.mjs`), listener (`devspec-remote-listen.mjs`),
+ * and turn hooks (`mirror-turn.mjs`) (decision 91d7b47c / requirement 3c5147a7,
+ * item 2145bd84).
  *
  * Logical justification: 10 seconds tolerates brief network jitter so
  * working-state updates are not dropped while staying well inside the poll
