@@ -939,18 +939,17 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     }),
   ].join('\n')
 
-  it('extracts thinking summaries, toolAction/toolSummary, and subagent invocations', () => {
+  it('extracts toolAction/toolSummary and subagent invocations while dropping model thinking (decision 0c496777)', () => {
     const { events, markdown } = extractAntigravityTrailFromTranscript(sampleTranscript, {
       sinceIso: '2026-10-13T22:00:01.000Z',
     })
-    assert.equal(events.length, 3)
-    assert.equal(events[0].kind, 'thinking')
-    assert.match(events[0].label, /inspect the remote poller script/)
-    assert.equal(events[1].kind, 'tool')
-    assert.equal(events[1].action, 'Viewing devspec-remote-poll.mjs')
-    assert.equal(events[2].kind, 'subagent')
-    assert.equal(events[2].role, 'Plugin Architecture Researcher')
-    assert.match(markdown, /> 💭 Let us inspect the remote poller script/)
+    assert.equal(events.length, 2)
+    assert.equal(events.some((e) => e.kind === 'thinking'), false)
+    assert.equal(events[0].kind, 'tool')
+    assert.equal(events[0].action, 'Viewing devspec-remote-poll.mjs')
+    assert.equal(events[1].kind, 'subagent')
+    assert.equal(events[1].role, 'Plugin Architecture Researcher')
+    assert.equal(markdown.includes('Let us inspect the remote poller script'), false)
     assert.match(markdown, /✓ `read` — `\/tmp\/foo\.mjs` → Viewing devspec-remote-poll\.mjs/)
     assert.match(markdown, /✓ `invoke_subagent` — `Plugin Architecture Researcher`/)
   })
@@ -978,7 +977,7 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     assert.equal(calls[0].name, 'post_session_message')
     assert.equal(calls[0].arguments.phase, 'trail')
     assert.equal(calls[0].arguments.connection_id, ME)
-    assert.equal(calls[0].arguments.trail_events.length, 3)
+    assert.equal(calls[0].arguments.trail_events.length, 2)
 
     // Calling again with the same signature does not re-post
     const second = await streamTurnTrailIfChanged({

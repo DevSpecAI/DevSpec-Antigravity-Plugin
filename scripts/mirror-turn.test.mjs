@@ -539,8 +539,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
         postCall.arguments.message,
         'Everything in readme.md looks clean and up to date.',
       )
-      assert.match(postCall.arguments.work_trail, /Viewing readme\.md/)
-      assert.equal(postCall.arguments.trail_events.length, 2)
+      assert.equal(postCall.arguments.work_trail, undefined, 'retired work_trail is never sent on Stop')
+      assert.equal(postCall.arguments.trail_events.length, 1)
+      assert.equal(postCall.arguments.trail_events[0].kind, 'tool')
 
       // Now verify that when writeExplicitReplyMarker was called during the turn, Stop does NOT post a duplicate reply
       calls.length = 0
@@ -814,13 +815,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
         fs.readFileSync(transcriptPath, 'utf8'),
         { sinceMs: startedAt },
       )
-      // 1 thinking event (containing full redacted text) + 1 bash tool + 1 domain (claim_work_item) + 1 subagent = 4 trail events
-      assert.equal(extracted.events.length, 4)
-      assert.equal(extracted.events[0].kind, 'thinking')
-      assert.match(extracted.events[0].text, /First paragraph of reasoning\./)
-      assert.match(extracted.events[0].text, /token \[REDACTED\]\./)
+      // 1 bash tool + 1 domain (claim_work_item) + 1 subagent = 3 Activity events (thinking retired, decision 0c496777)
+      assert.equal(extracted.events.length, 3)
+      assert.equal(extracted.events.some((e) => e.kind === 'thinking'), false)
+      assert.equal(extracted.markdown.includes('First paragraph of reasoning'), false)
 
-      const bashEv = extracted.events[1]
+      const bashEv = extracted.events[0]
       assert.equal(bashEv.kind, 'tool')
       assert.equal(bashEv.name, 'bash')
       assert.equal(bashEv.status, 'ok')
@@ -828,7 +828,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(bashEv.args, 'git status --short && echo [REDACTED]')
       assert.equal(bashEv.result, 'Checking git status')
 
-      const domainEv = extracted.events[2]
+      const domainEv = extracted.events[1]
       assert.equal(domainEv.kind, 'domain')
       assert.equal(domainEv.domain, 'task')
       assert.equal(domainEv.action, 'claimed')
@@ -836,7 +836,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(domainEv.status, 'ok')
       assert.equal(domainEv.id, '4cbd20e0-1417-4c5f-9d99-28f5607bf296')
 
-      const subEv = extracted.events[3]
+      const subEv = extracted.events[2]
       assert.equal(subEv.kind, 'subagent')
       assert.equal(subEv.name, 'invoke_subagent')
       assert.equal(subEv.status, 'ok')
@@ -863,7 +863,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(calls[0].name, 'post_session_message')
       assert.equal(calls[0].arguments.phase, 'trail')
       assert.equal(calls[0].arguments.message, extracted.markdown)
-      assert.equal(calls[0].arguments.trail_events.length, 4)
+      assert.equal(calls[0].arguments.trail_events.length, 3)
 
       // Immediate second call with unchanged transcript is skipped
       const duplicateStream = await streamTurnTrailIfChanged(state, {
@@ -874,7 +874,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(duplicateStream.reason, 'unchanged')
       assert.equal(calls.length, 1)
 
-      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true + work_trail + trail_events
+      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true + trail_events (no work_trail)
       fs.appendFileSync(
         transcriptPath,
         JSON.stringify({
@@ -901,7 +901,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.ok(finalPost, 'finalizes streamed trail on Stop')
       assert.equal(finalPost.arguments.complete_turn, true)
       assert.equal(finalPost.arguments.message, 'All checks passed and work item is claimed.')
-      assert.equal(finalPost.arguments.trail_events.length, 4)
+      assert.equal(finalPost.arguments.work_trail, undefined)
+      assert.equal(finalPost.arguments.trail_events.length, 3)
 
       // Sessionless remote turn (e.g. automation run on unattached agent) streams trail without session_id
       const sessionlessState = {

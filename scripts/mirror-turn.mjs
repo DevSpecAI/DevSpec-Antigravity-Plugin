@@ -3290,22 +3290,8 @@ export function extractAntigravityTrailFromTranscript(
       continue
     }
 
-    if (typeof step.thinking === 'string' && step.thinking.trim()) {
-      const summary = summarizeThinkingText(step.thinking, 220)
-      const fullThinking = clampTrailField(redactSecretsFromText(step.thinking.trim()))
-      if (summary && fullThinking) {
-        seq++
-        events.push({
-          seq,
-          kind: 'thinking',
-          text: fullThinking,
-          label: summary,
-          ...(occurredAt ? { occurredAt } : {}),
-          step_index: step.step_index ?? null,
-        })
-        bullets.push(`> 💭 ${summary}`)
-      }
-    }
+    // Technical details / raw model thinking is retired for connected coding agents
+    // (decision 0c496777, item 2145bd84): never extract or transmit `step.thinking`.
 
     for (const { toolName, args } of visibleToolCalls) {
       if (toolName === 'invoke_subagent' || toolName === 'default_api:invoke_subagent') {
@@ -4773,7 +4759,6 @@ export async function handleMirrorTurn(
                   local_turn: true,
                 }
               : {}),
-            ...(trail.markdown ? { work_trail: trail.markdown } : {}),
             ...(trail.events.length > 0 ? { trail_events: trail.events } : {}),
             ...(telemetry ? { agent_stats: telemetry } : {}),
             ...(telemetry?.model?.id

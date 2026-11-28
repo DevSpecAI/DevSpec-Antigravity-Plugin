@@ -843,6 +843,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
           step_index: 1,
           type: 'PLANNER_RESPONSE',
           created_at: new Date(t0 + 100).toISOString(),
+          thinking: 'SYNTHETIC_AGY_THINKING_MARKER',
           tool_calls: [{ name: 'default_api:read_file', args: { Path: '/repo/a.ts' } }],
         }) + '\n',
       )
@@ -856,7 +857,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.equal(autoRes.streamed, false)
       assert.equal(autoRes.reason, 'automation_turn')
 
-      // Ordinary room command streams structured trail_events for Activity without raw work_trail
+      // Ordinary room command streams structured trail_events for Activity without raw work_trail or model thinking
       writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'command', id: CMD_MSG_ID } }, fx.connDir)
       const posted = []
       const cmdRes = await streamTurnTrailIfChanged(fx.state, {
@@ -871,6 +872,8 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.equal(posted.length, 1)
       assert.equal(posted[0].arguments.phase, 'trail')
       assert.equal(posted[0].arguments.work_trail, undefined, 'must not send raw work_trail')
+      assert.equal(JSON.stringify(posted[0]).includes('SYNTHETIC_AGY_THINKING_MARKER'), false, 'must never transmit model thinking')
+      assert.equal(posted[0].arguments.trail_events.some((e) => e.kind === 'thinking'), false)
       assert.ok(Array.isArray(posted[0].arguments.trail_events) && posted[0].arguments.trail_events.length > 0)
     } finally {
       fx.cleanup()

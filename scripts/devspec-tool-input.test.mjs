@@ -238,7 +238,8 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
         id: 'Gemini 4 Argon',
       })
       assert.equal(res.overwrite.Arguments.work_trail, undefined)
-      assert.equal(res.overwrite.Arguments.trail_events.length, 2)
+      assert.equal(res.overwrite.Arguments.trail_events.length, 1)
+      assert.equal(res.overwrite.Arguments.trail_events.some((e) => e.kind === 'thinking'), false)
       assert.equal(
         fs.existsSync(path.join(fx.connDir, `${CONN_ID}.explicit-reply`)),
         true,
