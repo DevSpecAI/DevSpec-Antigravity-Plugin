@@ -127,7 +127,11 @@ import { localTurnToComplete } from './local-turn.mjs'
 import { commandPickupIdentity, turnCompletionIdentities } from './turn-completion.mjs'
 import { noteUsageRefusalSent, usageRefusalArgument } from './usage-refusal.mjs'
 import {
+  extractKeepaliveErrorRefusal,
+  formatKeepaliveRefusal,
   isNonCommandWorkSubject,
+  isTurnMarkerActive,
+  parseKeepaliveRefusal,
   sameWorkSubject,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
@@ -372,15 +376,8 @@ export function isNoWorkingAttemptRefusal(err) {
   return /No working attempt to keep alive/i.test(message)
 }
 
-export function isTurnMarkerActive(marker, now = Date.now(), maxTurnMs = MAX_TURN_MS) {
-  if (!marker || typeof marker.startedAt !== 'number') return false
-  if (marker.held === true) return true
-  const lastActiveAt = Math.max(
-    marker.startedAt,
-    typeof marker.lastToolAt === 'number' ? marker.lastToolAt : 0,
-  )
-  return now - lastActiveAt < maxTurnMs
-}
+// Re-export the single authoritative turn-liveness boundary from work-subject.mjs.
+export { isTurnMarkerActive }
 
 export function hasPostReplyToolActivity(marker, now = Date.now(), windowMs = 30_000) {
   if (!marker || typeof marker.lastToolAt !== 'number') return false
@@ -1116,6 +1113,32 @@ const ACTIVITY_VERB_TOOL = {
   complete: 'report_complete',
 }
 
+export function keepaliveRefusalPath(connectionId, dir = CONNECTIONS_DIR) {
+  return path.join(dir, `${connectionId}.keepalive-refusal.json`)
+}
+
+export function recordKeepaliveRefusal(connectionId, refusal, { verb = 'keepalive', dir = CONNECTIONS_DIR } = {}) {
+  if (!connectionId || !refusal || typeof refusal !== 'object') return
+  try {
+    writePrivateJson(keepaliveRefusalPath(connectionId, dir), {
+      recorded_at: new Date().toISOString(),
+      verb,
+      refusal,
+    })
+  } catch {
+    /* non-fatal diagnostics persistence */
+  }
+}
+
+export function clearKeepaliveRefusal(connectionId, dir = CONNECTIONS_DIR) {
+  if (!connectionId) return
+  try {
+    fs.rmSync(keepaliveRefusalPath(connectionId, dir), { force: true })
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * What the poller reports for the turn marker it sees now, given the turn it saw last
  * (item 6ccb8be1). `seen` is the poller's memory of that turn: the marker's `startedAt`,
@@ -1257,12 +1280,15 @@ export function createTurnActivityReporter({
   readOwnedCount = () => 0,
   getContinuation = () => null,
   keepaliveContinuation = async () => {},
+  onKeepaliveRefusal = null,
+  onKeepaliveRenewed = null,
   log = (line) => process.stderr.write(line),
   now = () => Date.now(),
 }) {
   let seen = null
   // The commands of the turn this poller last reported a pickup for.
   let pickedUp = []
+  let lastKeepaliveRefusalValue = null
 
   const commandKey = (identity) =>
     identity?.command_turn_id ? `${identity.command_turn_id}:${identity.command_message_id}` : null
@@ -1300,7 +1326,7 @@ export function createTurnActivityReporter({
       return
     }
     try {
-      await callTool({
+      const res = await callTool({
         name,
         arguments: {
           connection_id: connectionId,
@@ -1309,8 +1335,30 @@ export function createTurnActivityReporter({
         },
       })
       if (verb === 'pickup') notePickup(identity)
+      if (verb === 'keepalive') {
+        const parsed = parseKeepaliveRefusal(res)
+        if (parsed.refused) {
+          lastKeepaliveRefusalValue = parsed.refusal
+          if (typeof onKeepaliveRefusal === 'function') onKeepaliveRefusal(parsed.refusal, { verb, identity })
+          log(
+            `devspec-remote-poll: activity verb keepalive (${name}) lease not renewed: ${formatKeepaliveRefusal(parsed.refusal)}\n`,
+          )
+        } else {
+          lastKeepaliveRefusalValue = null
+          if (typeof onKeepaliveRenewed === 'function') onKeepaliveRenewed()
+        }
+      }
     } catch (e) {
-      log(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+      const refusal = extractKeepaliveErrorRefusal(e)
+      if (refusal) {
+        if (verb === 'keepalive') {
+          lastKeepaliveRefusalValue = refusal
+          if (typeof onKeepaliveRefusal === 'function') onKeepaliveRefusal(refusal, { verb, identity })
+        }
+        log(`devspec-remote-poll: activity verb ${verb} (${name}) refused: ${formatKeepaliveRefusal(refusal)}\n`)
+      } else {
+        log(`devspec-remote-poll: activity verb ${verb} (${name}) failed: ${e.message}\n`)
+      }
       if (!isNoWorkingAttemptRefusal(e)) return
       if (verb === 'keepalive' && seen?.nonCommandTurn) {
         // Non-command turns keep `keepsAlive` cleanly without clearing `.turn` on
@@ -1359,6 +1407,9 @@ export function createTurnActivityReporter({
           await send(step.verb, keepaliveArgs)
         }
       }
+    },
+    lastKeepaliveRefusal() {
+      return lastKeepaliveRefusalValue
     },
   }
 }
@@ -2041,7 +2092,7 @@ async function main() {
     const held = interactionContinuation
     if (!held) return
     try {
-      await mcpToolsCall({
+      const res = await mcpToolsCall({
         mcpUrl,
         token,
         connectionCapability,
@@ -2053,10 +2104,27 @@ async function main() {
         },
         timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
       })
+      const parsed = parseKeepaliveRefusal(res)
+      if (parsed.refused) {
+        recordKeepaliveRefusal(connectionId, parsed.refusal, { verb: 'interaction_keepalive' })
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive lease not renewed: ${formatKeepaliveRefusal(parsed.refusal)}\n`,
+        )
+      } else {
+        clearKeepaliveRefusal(connectionId)
+      }
     } catch (e) {
-      process.stderr.write(
-        `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
-      )
+      const refusal = extractKeepaliveErrorRefusal(e)
+      if (refusal) {
+        recordKeepaliveRefusal(connectionId, refusal, { verb: 'interaction_keepalive' })
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive refused: ${formatKeepaliveRefusal(refusal)}\n`,
+        )
+      } else {
+        process.stderr.write(
+          `devspec-remote-poll: exact interaction keepalive failed: ${e.message}\n`,
+        )
+      }
       if (/identity|not working|denied|authority/i.test(e.message || '')) {
         clearInteractionContinuation('keepalive_rejected')
       }
@@ -2079,6 +2147,9 @@ async function main() {
     readOwnedCount: (m) => readOwnedLines(connectionId, m, CONNECTIONS_DIR).length,
     getContinuation: () => interactionContinuation,
     keepaliveContinuation: keepaliveInteractionContinuation,
+    onKeepaliveRefusal: (refusal, { verb } = {}) =>
+      recordKeepaliveRefusal(connectionId, refusal, { verb: verb || 'keepalive' }),
+    onKeepaliveRenewed: () => clearKeepaliveRefusal(connectionId),
   })
 
   let shuttingDown = false

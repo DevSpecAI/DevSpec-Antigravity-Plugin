@@ -32,6 +32,24 @@ import { commandPickupIdentity, commandTurnsFromEntry } from './turn-completion.
 export const TURN_STALENESS_CUTOFF_MS = 24 * 60 * 60 * 1000
 
 /**
+ * Single authoritative turn-liveness boundary shared by `mirror-turn.mjs` and
+ * `devspec-remote-poll.mjs` (decision 6459a009, requirement 3c5147a7).
+ *
+ * Held turns stay active while owned background work runs; unheld turns stay
+ * active until `maxTurnMs` (default `TURN_STALENESS_CUTOFF_MS`, 24 hours) has
+ * elapsed since the latest recorded turn activity (`startedAt` or `lastToolAt`).
+ */
+export function isTurnMarkerActive(marker, now = Date.now(), maxTurnMs = TURN_STALENESS_CUTOFF_MS) {
+  if (!marker || typeof marker.startedAt !== 'number') return false
+  if (marker.held === true) return true
+  const lastActiveAt = Math.max(
+    marker.startedAt,
+    typeof marker.lastToolAt === 'number' ? marker.lastToolAt : 0,
+  )
+  return now - lastActiveAt < maxTurnMs
+}
+
+/**
  * Shared HTTP request timeout for mechanical working-state lifecycle calls
  * (`report_pickup`, `report_keepalive`, `report_complete`) and live trail posts
  * across the poller (`devspec-remote-poll.mjs`), listener (`devspec-remote-listen.mjs`),
@@ -43,6 +61,54 @@ export const TURN_STALENESS_CUTOFF_MS = 24 * 60 * 60 * 1000
  * interval and hook timeout budgets.
  */
 export const TURN_ACTIVITY_REQUEST_TIMEOUT_MS = 10_000
+
+/**
+ * Inspect a resolved `report_keepalive` MCP response for a structured non-renewal
+ * refusal (e.g. `{ outcome: 'committed', connection_id, attempt_id, phase: 'working',
+ * renewed: false, message: 'Lease NOT renewed: ...' }`) (requirement 4e32d1a5).
+ * Preserves every structured field unmodified rather than flattening to prose.
+ */
+export function parseKeepaliveRefusal(response) {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) {
+    return { refused: false, refusal: null }
+  }
+  if (
+    response.renewed === false ||
+    response.ok === false ||
+    typeof response.error === 'string' ||
+    (typeof response.outcome === 'string' && response.outcome !== 'committed')
+  ) {
+    return { refused: true, refusal: response }
+  }
+  return { refused: false, refusal: null }
+}
+
+/** Extract a structured refusal object from a thrown error (`McpToolRefusalError`), or null. */
+export function extractKeepaliveErrorRefusal(err) {
+  if (!err || typeof err !== 'object') return null
+  if (err.refusal && typeof err.refusal === 'object' && !Array.isArray(err.refusal)) {
+    return err.refusal
+  }
+  if (err.raw && typeof err.raw === 'object' && !Array.isArray(err.raw)) {
+    return err.raw
+  }
+  return null
+}
+
+/** Serialize a structured keepalive refusal as credential-redacted JSON (zero field loss). */
+export function formatKeepaliveRefusal(refusal) {
+  if (!refusal || typeof refusal !== 'object') return ''
+  const redact = (value) =>
+    String(value)
+      .replace(/\b(dvs_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1…')
+      .replace(/\b(dvsc_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1…')
+      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[redacted]')
+  try {
+    return redact(JSON.stringify(refusal))
+  } catch {
+    return redact(String(refusal))
+  }
+}
 
 export const WORK_SUBJECT_KINDS = Object.freeze([
   'server_notice',

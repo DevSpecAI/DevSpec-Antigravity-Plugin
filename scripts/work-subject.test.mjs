@@ -18,17 +18,22 @@
  */
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildWakeDeliveryMessage } from './devspec-remote-listen.mjs'
 import {
   buildPollConnectionArguments,
+  clearKeepaliveRefusal,
   createTurnActivityReporter,
   isTurnMarkerActive as isPollMarkerActive,
+  keepaliveRefusalPath,
   MAX_TURN_MS,
   planTurnActivity,
+  recordKeepaliveRefusal,
 } from './devspec-remote-poll.mjs'
 import { McpToolRefusalError } from './mcp-call.mjs'
 import {
@@ -51,11 +56,13 @@ import {
 import { runPostToolDispatch } from './post-tool-dispatch.mjs'
 import {
   isNonCommandWorkSubject,
+  isTurnMarkerActive,
   normalizeWorkSubject,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
   turnProgressMarker,
   wireWorkSubjectFromMarker,
+  WORK_SUBJECT_KINDS,
   workSubjectFromEntry,
   workSubjectFromMarker,
   workSubjectFromNotice,
@@ -178,23 +185,161 @@ describe('work_subject wire shape & 24-hour staleness cutoff (item 2145bd84)', (
     )
   })
 
-  it('shares a single 24-hour staleness cutoff across mirror-turn.mjs and devspec-remote-poll.mjs', () => {
+  it('shares a single 24-hour staleness cutoff and liveness boundary across mirror-turn.mjs and devspec-remote-poll.mjs', () => {
     const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000
     assert.equal(TURN_STALENESS_CUTOFF_MS, TWENTY_FOUR_HOURS_MS)
-    assert.equal(NO_SIGN_OF_LIFE_MS, TWENTY_FOUR_HOURS_MS)
-    assert.equal(MAX_TURN_MS, TWENTY_FOUR_HOURS_MS)
+    assert.equal(NO_SIGN_OF_LIFE_MS, TURN_STALENESS_CUTOFF_MS)
+    assert.equal(MAX_TURN_MS, TURN_STALENESS_CUTOFF_MS)
+    assert.strictEqual(isMirrorMarkerActive, isTurnMarkerActive)
+    assert.strictEqual(isPollMarkerActive, isTurnMarkerActive)
 
     const now = 1_800_000_000_000
     const at23h59m = { startedAt: now - (TWENTY_FOUR_HOURS_MS - 60_000) }
     const at24h01m = { startedAt: now - (TWENTY_FOUR_HOURS_MS + 60_000) }
     const heldAt30h = { startedAt: now - 30 * 60 * 60 * 1000, held: true }
 
+    assert.equal(isTurnMarkerActive(at23h59m, now), true)
     assert.equal(isMirrorMarkerActive(at23h59m, now), true)
     assert.equal(isPollMarkerActive(at23h59m, now), true)
+    assert.equal(isTurnMarkerActive(at24h01m, now), false)
     assert.equal(isMirrorMarkerActive(at24h01m, now), false)
     assert.equal(isPollMarkerActive(at24h01m, now), false)
+    assert.equal(isTurnMarkerActive(heldAt30h, now), true)
     assert.equal(isMirrorMarkerActive(heldAt30h, now), true)
     assert.equal(isPollMarkerActive(heldAt30h, now), true)
+  })
+
+  it('pins the 24-hour staleness cutoff and work_subject kinds against DevSpecV2 server TS and SQL migration (requirement 3c5147a7)', async (t) => {
+    const SERVER_WORK_SUBJECT = 'packages/core/src/connections/work-subject.ts'
+    const SERVER_MIGRATION = 'supabase/migrations/1772_agent_work_subject_and_24h_staleness_bound.sql'
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const repoRoot = path.resolve(here, '..')
+    const named = process.env.DEVSPEC_V2_ROOT?.trim()
+    let serverRoot = null
+    if (named) {
+      serverRoot = path.resolve(named)
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_WORK_SUBJECT)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_WORK_SUBJECT}`,
+      )
+      assert.ok(
+        fs.existsSync(path.join(serverRoot, SERVER_MIGRATION)),
+        `DEVSPEC_V2_ROOT names ${serverRoot}, which has no ${SERVER_MIGRATION}`,
+      )
+    } else {
+      for (let dir = path.dirname(repoRoot); ; dir = path.dirname(dir)) {
+        const candidate = path.join(dir, 'devspecv2')
+        if (
+          fs.existsSync(path.join(candidate, SERVER_WORK_SUBJECT)) &&
+          fs.existsSync(path.join(candidate, SERVER_MIGRATION))
+        ) {
+          serverRoot = candidate
+          break
+        }
+        if (path.dirname(dir) === dir) break
+      }
+      if (!serverRoot) {
+        t.skip('no paired devspecv2 checkout with work-subject staleness contract beside this repo')
+        return
+      }
+    }
+
+    const workSubjectPath = path.join(serverRoot, SERVER_WORK_SUBJECT)
+    const tsx = path.join(serverRoot, 'node_modules/.bin/tsx')
+    let serverContract
+    if (fs.existsSync(tsx)) {
+      const script = `import { ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS } from ${JSON.stringify(workSubjectPath)}
+process.stdout.write(JSON.stringify({ ACTIVITY_PROGRESS_STALENESS_HOURS, ACTIVITY_PROGRESS_STALENESS_MS, WORK_SUBJECT_KINDS }))`
+      serverContract = JSON.parse(
+        execFileSync(tsx, ['-e', script], { cwd: serverRoot, encoding: 'utf8' }),
+      )
+    } else {
+      serverContract = await import(pathToFileURL(workSubjectPath).href)
+    }
+
+    const migrationSql = fs.readFileSync(path.join(serverRoot, SERVER_MIGRATION), 'utf8')
+    const sqlMatch = migrationSql.match(
+      /v_stale_before\s+timestamptz\s*:=\s*coalesce\(p_now,\s*now\(\)\)\s*-\s*interval\s*'(\d+)\s+hours'/i,
+    )
+    assert.ok(sqlMatch, 'server migration must define v_stale_before interval in hours')
+    const sqlHours = Number(sqlMatch[1])
+
+    assert.equal(TURN_STALENESS_CUTOFF_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_MS)
+    assert.equal(TURN_STALENESS_CUTOFF_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_HOURS * 60 * 60 * 1000)
+    assert.equal(TURN_STALENESS_CUTOFF_MS, sqlHours * 60 * 60 * 1000)
+    assert.equal(NO_SIGN_OF_LIFE_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_MS)
+    assert.equal(MAX_TURN_MS, serverContract.ACTIVITY_PROGRESS_STALENESS_MS)
+    assert.deepEqual([...WORK_SUBJECT_KINDS], [...serverContract.WORK_SUBJECT_KINDS])
+  })
+
+  it('preserves, forwards, persists, and logs structured renewed:false keepalive refusals (requirement 4e32d1a5)', async () => {
+    const fx = makeEnvFixture()
+    try {
+      const logs = []
+      const forwarded = []
+      const marker = {
+        startedAt: 1_700_000_000_000,
+        workSubject: { kind: 'server_notice', id: NOTICE_ID },
+        activitySeq: 1,
+      }
+      const keepaliveRefusal = {
+        outcome: 'committed',
+        connection_id: CONN_ID,
+        attempt_id: '88888888-8888-4888-8888-888888888888',
+        phase: 'working',
+        renewed: false,
+        message:
+          'Lease NOT renewed: the progress marker has not advanced within the staleness bound. If the work is done, close it with report_complete; if it is genuinely ongoing, progress (a tool event, a post) renews the next beat.',
+        guidance: { next_action: 'report_complete_or_advance_progress' },
+      }
+      let keepaliveCount = 0
+      const reporter = createTurnActivityReporter({
+        connectionId: CONN_ID,
+        callTool: async ({ name }) => {
+          if (name === 'report_keepalive') {
+            keepaliveCount += 1
+            return keepaliveCount === 1
+              ? keepaliveRefusal
+              : {
+                  outcome: 'committed',
+                  connection_id: CONN_ID,
+                  attempt_id: keepaliveRefusal.attempt_id,
+                  phase: 'working',
+                  renewed: true,
+                  message: 'Working lease refreshed.',
+                }
+          }
+          return { outcome: 'committed', attempt_id: keepaliveRefusal.attempt_id }
+        },
+        readMarker: () => marker,
+        clearMarker: () => {},
+        onKeepaliveRefusal: (refusal) => {
+          forwarded.push(refusal)
+          recordKeepaliveRefusal(CONN_ID, refusal, { dir: fx.connDir })
+        },
+        onKeepaliveRenewed: () => clearKeepaliveRefusal(CONN_ID, fx.connDir),
+        log: (line) => logs.push(line),
+      })
+
+      await reporter.observe(marker, { sessionId: SESS_ID })
+      await reporter.observe(marker, { sessionId: SESS_ID })
+
+      assert.deepEqual(forwarded, [keepaliveRefusal])
+      assert.deepEqual(reporter.lastKeepaliveRefusal(), keepaliveRefusal)
+      assert.equal(logs.length, 1)
+      assert.ok(logs[0].includes('"renewed":false'))
+      assert.ok(logs[0].includes('"attempt_id":"88888888-8888-4888-8888-888888888888"'))
+      assert.ok(logs[0].includes('"next_action":"report_complete_or_advance_progress"'))
+      const persisted = JSON.parse(fs.readFileSync(keepaliveRefusalPath(CONN_ID, fx.connDir), 'utf8'))
+      assert.deepEqual(persisted.refusal, keepaliveRefusal)
+
+      // Next keepalive renews cleanly -> clears persisted and in-memory refusal state.
+      await reporter.observe({ ...marker, activitySeq: 2, lastToolAt: 1_700_000_005_000 }, { sessionId: SESS_ID })
+      assert.equal(reporter.lastKeepaliveRefusal(), null)
+      assert.equal(fs.existsSync(keepaliveRefusalPath(CONN_ID, fx.connDir)), false)
+    } finally {
+      fx.cleanup()
+    }
   })
 
   it('produces deterministic progress_marker that stays stable when idle and advances monotonically on real activity', () => {

@@ -72,6 +72,7 @@ import { noteUsageRefusalSent, recordTurnOutcome, usageRefusalArgument, usageRef
 import { turnCompletionIdentities } from './turn-completion.mjs'
 import {
   isNonCommandWorkSubject,
+  isTurnMarkerActive,
   normalizeWorkSubject,
   TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   TURN_STALENESS_CUTOFF_MS,
@@ -157,15 +158,8 @@ export function readTurnMarker(connectionId, dir = CONNECTIONS_DIR) {
   }
 }
 
-export function isTurnMarkerActive(marker, now = Date.now(), maxTurnMs = DEFAULT_MAX_TURN_MS) {
-  if (!marker || typeof marker.startedAt !== 'number') return false
-  if (marker.held === true) return true
-  const lastActiveAt = Math.max(
-    marker.startedAt,
-    typeof marker.lastToolAt === 'number' ? marker.lastToolAt : 0,
-  )
-  return now - lastActiveAt < maxTurnMs
-}
+// Re-export the single authoritative turn-liveness boundary from work-subject.mjs.
+export { isTurnMarkerActive }
 
 export function isForegroundTurnRunning(marker, now = Date.now(), maxTurnMs = DEFAULT_MAX_TURN_MS) {
   if (!marker || marker.held === true) return false
