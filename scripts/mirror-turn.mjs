@@ -3628,6 +3628,13 @@ export async function streamTurnTrailIfChanged(
     prev = null
   }
   if (prev && prev.startedAt === marker.startedAt) {
+    if (prev.terminalRefusal) {
+      return {
+        streamed: false,
+        reason: 'server_refused',
+        ...prev.terminalRefusal,
+      }
+    }
     if (prev.signature === trail.signature) {
       return { streamed: false, reason: 'unchanged' }
     }
@@ -3706,6 +3713,18 @@ export async function streamTurnTrailIfChanged(
   const refusalReturn = (raw) => {
     const refusal = parseRefusalPayload(raw)
     const delivery = refusal?.delivery && typeof refusal.delivery === 'object' ? refusal.delivery : null
+    const attemptId =
+      typeof refusal?.attempt_id === 'string'
+        ? refusal.attempt_id
+        : typeof delivery?.attempt_id === 'string'
+          ? delivery.attempt_id
+          : undefined
+    const refusalReason =
+      typeof refusal?.reason === 'string'
+        ? refusal.reason
+        : typeof delivery?.reason === 'string'
+          ? delivery.reason
+          : undefined
     const outcome =
       typeof refusal?.outcome === 'string'
         ? refusal.outcome
@@ -3732,15 +3751,35 @@ export async function streamTurnTrailIfChanged(
         : typeof delivery?.awaiting_input === 'boolean'
           ? delivery.awaiting_input
           : undefined
-    return {
-      streamed: false,
-      reason: 'server_refused',
+    const structured = {
       ...(refusal ? { refusal } : {}),
       ...(delivery ? { delivery } : {}),
+      ...(attemptId !== undefined ? { attempt_id: attemptId } : {}),
+      ...(refusalReason !== undefined ? { refusal_reason: refusalReason } : {}),
       ...(outcome !== undefined ? { outcome } : {}),
       ...(terminal !== undefined ? { terminal } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
       ...(awaitingInput !== undefined ? { awaiting_input: awaitingInput } : {}),
+    }
+    if (terminal === true || retryable === false) {
+      try {
+        fs.mkdirSync(connectionsDir, { recursive: true })
+        fs.writeFileSync(
+          stateFile,
+          JSON.stringify({
+            ...(prev && prev.startedAt === marker.startedAt ? prev : { startedAt: marker.startedAt }),
+            terminalRefusal: structured,
+          }),
+          { mode: 0o600 },
+        )
+      } catch {
+        /* non-fatal */
+      }
+    }
+    return {
+      streamed: false,
+      reason: 'server_refused',
+      ...structured,
     }
   }
   try {

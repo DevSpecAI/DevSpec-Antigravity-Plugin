@@ -727,26 +727,50 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         }) + '\n',
       )
       const refusalPayload = {
+        attempt_id: '99999999-9999-4999-8999-999999999999',
         outcome: 'already_finalized',
+        reason: 'attempt_finalized',
         terminal: true,
         retryable: false,
         awaiting_input: false,
-        delivery: { status: 'skipped', outcome: 'already_finalized', terminal: true, retryable: false },
+        delivery: { status: 'skipped', outcome: 'already_finalized', reason: 'attempt_finalized', terminal: true, retryable: false },
         error: 'Turn already finalized',
       }
+      let callCount = 0
       const res = await streamTurnTrailIfChanged(fx.state, {
         connectionsDir: fx.connDir,
         home: fx.home,
-        call: async () => ({ isError: true, content: [{ type: 'text', text: JSON.stringify(refusalPayload) }] }),
+        call: async () => {
+          callCount += 1
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify(refusalPayload) }] }
+        },
       })
+      assert.equal(callCount, 1)
       assert.equal(res.streamed, false)
       assert.equal(res.reason, 'server_refused')
+      assert.equal(res.attempt_id, '99999999-9999-4999-8999-999999999999')
+      assert.equal(res.refusal_reason, 'attempt_finalized')
       assert.equal(res.outcome, 'already_finalized')
       assert.equal(res.terminal, true)
       assert.equal(res.retryable, false)
       assert.equal(res.awaiting_input, false)
       assert.deepEqual(res.delivery, refusalPayload.delivery)
       assert.equal(res.refusal.error, 'Turn already finalized')
+
+      // Second tick on the same terminal refusal stops retrying and returns the persisted refusal.
+      const second = await streamTurnTrailIfChanged(fx.state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async () => {
+          callCount += 1
+          return { ok: true }
+        },
+      })
+      assert.equal(callCount, 1)
+      assert.equal(second.reason, 'server_refused')
+      assert.equal(second.attempt_id, '99999999-9999-4999-8999-999999999999')
+      assert.equal(second.terminal, true)
+      assert.equal(second.retryable, false)
     } finally {
       fx.cleanup()
     }
