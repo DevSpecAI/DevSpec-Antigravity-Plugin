@@ -457,7 +457,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('posts a fallback post_session_message with trail_events (no work_trail) on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
+  it('flushes the turn steps as a live update, then posts a fallback post_session_message with no Activity on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fallback-reply-'))
     try {
       const connId = '44444444-5555-4666-8777-888888888888'
@@ -531,7 +531,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
         },
       )
       assert.equal(stopRes.ok, true)
-      const postCall = calls.find((c) => c.name === 'post_session_message')
+      const posts = calls.filter((c) => c.name === 'post_session_message')
+      assert.equal(posts.length, 2, 'one live Activity update, then the fallback reply')
+      const [flushCall, postCall] = posts
+      assert.equal(flushCall.arguments.phase, 'trail', 'the not-yet-delivered steps go first, as a live update')
+      assert.equal('message' in flushCall.arguments, false)
+      assert.deepEqual(flushCall.arguments.trail_events.map((e) => [e.kind, e.name]), [['tool', 'read']])
       assert.ok(postCall, 'posts fallback reply on Stop when no explicit post_session_message was called')
       assert.equal(postCall.arguments.connection_id, connId)
       assert.equal(postCall.arguments.session_id, sessId)
@@ -540,8 +545,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
         'Everything in readme.md looks clean and up to date.',
       )
       assert.equal(postCall.arguments.work_trail, undefined, 'retired work_trail is never sent on Stop')
-      assert.equal(postCall.arguments.trail_events.length, 1)
-      assert.equal(postCall.arguments.trail_events[0].kind, 'tool')
+      assert.equal('trail_events' in postCall.arguments, false, 'the fallback reply carries no Activity')
+      assert.equal(
+        fs.existsSync(path.join(tmpDir, `${connId}.trail-state.json`)),
+        false,
+        'an ended turn leaves no delivery record behind',
+      )
 
       // Now verify that when writeExplicitReplyMarker was called during the turn, Stop does NOT post a duplicate reply
       calls.length = 0
@@ -876,7 +885,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(duplicateStream.reason, 'unchanged')
       assert.equal(calls.length, 1)
 
-      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true + trail_events (no work_trail)
+      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true and no Activity on the reply;
+      // every step was already streamed, so Stop sends no extra live update
       fs.appendFileSync(
         transcriptPath,
         JSON.stringify({
@@ -904,7 +914,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(finalPost.arguments.complete_turn, true)
       assert.equal(finalPost.arguments.message, 'All checks passed and work item is claimed.')
       assert.equal(finalPost.arguments.work_trail, undefined)
-      assert.equal(finalPost.arguments.trail_events.length, 3)
+      assert.equal('trail_events' in finalPost.arguments, false, 'the fallback reply carries no Activity')
+      assert.equal(
+        calls.filter((c) => c.name === 'post_session_message').length,
+        1,
+        'nothing new since the last live update, so no pre-reply flush',
+      )
 
       // Sessionless remote turn (e.g. automation run on unattached agent) streams trail without session_id
       const sessionlessState = {
@@ -3269,7 +3284,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('excludes pause steps from explicit post_session_message trail_events attached by PreToolUse (02f4ce2b, a2d9f38f)', async () => {
+  it('excludes pause steps from the pre-reply Activity flush PreToolUse prepares for an explicit post_session_message (02f4ce2b, a2d9f38f)', async () => {
     const { prepareDevspecToolInput } = await import('./devspec-tool-input.mjs')
     const { writeLocalBond } = await import('./remote-control-state.mjs')
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-explicit-trail-exclude-'))
@@ -3333,6 +3348,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
           .join('\n') + '\n',
       )
 
+      const handed = []
       const out = prepareDevspecToolInput(
         {
           conversationId: convId,
@@ -3344,14 +3360,16 @@ describe('Antigravity native hook payload & transcript handling', () => {
             Arguments: { message: 'All done!', complete_turn: true },
           },
         },
-        { home: tmpHome, env: {} },
+        { home: tmpHome, env: {}, onReplyTrail: (trail) => handed.push(trail) },
       )
       const args = out?.hookSpecificOutput?.updatedInput?.Arguments
       assert.equal(args?.work_trail, undefined, 'explicit reply omits raw work_trail')
-      assert.ok(Array.isArray(args?.trail_events) && args.trail_events.length > 0, 'expected explicit reply to attach trail_events')
-      assert.ok(JSON.stringify(args.trail_events).includes('command-before.ts'))
-      assert.ok(JSON.stringify(args.trail_events).includes('command-after.ts'))
-      assert.equal(JSON.stringify(args.trail_events).includes('quiet-check-helper.ts'), false)
+      assert.equal(args?.trail_events, undefined, 'explicit reply carries no Activity')
+      assert.equal(handed.length, 1, 'the turn steps go to the pre-reply flush')
+      const flushed = JSON.stringify(handed[0].events)
+      assert.ok(flushed.includes('command-before.ts'))
+      assert.ok(flushed.includes('command-after.ts'))
+      assert.equal(flushed.includes('quiet-check-helper.ts'), false)
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }

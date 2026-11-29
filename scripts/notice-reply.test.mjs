@@ -345,7 +345,7 @@ describe('a notice that arrives while a command is being worked', () => {
       const answer = prePost(fx, { message: 'Done with your request.', complete_turn: true })
       assert.equal(answer.system_notice_ids, undefined, 'the command answer is never stamped')
       assert.equal(answer.work_trail, undefined, 'raw work_trail is omitted')
-      assert.ok(Array.isArray(answer.trail_events) && answer.trail_events.length > 0, 'the command answer keeps its trail_events')
+      assert.equal(answer.trail_events, undefined, 'the command answer carries no Activity: steps go as live updates')
 
       // A host whose cached schema predates system_notice_ids sent the array as a string.
       const reply = prePost(fx, { message: 'Heads up: a finding on your work.', system_notice_ids: `["${NOTICE_A}"]` })
@@ -383,10 +383,11 @@ describe('a notice that arrives while a command is being worked', () => {
           return { ok: true }
         },
       })
-      const post = calls.find((c) => c.name === 'post_session_message')
+      const post = calls.find((c) => c.name === 'post_session_message' && c.arguments.phase !== 'trail')
       assert.ok(post, 'the command still gets its answer')
       assert.equal(post.arguments.complete_turn, true)
       assert.equal(post.arguments.system_notice_ids, undefined)
+      assert.equal(post.arguments.trail_events, undefined, 'the answer carries no Activity')
     } finally {
       fx.cleanup()
     }

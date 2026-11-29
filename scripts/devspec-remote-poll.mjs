@@ -1872,10 +1872,10 @@ export {
  * Helper retained for unit tests (`devspec-remote-poll.test.mjs`).
  * NOTE: Not called inside the 2s poller loop so that turns that end without an
  * explicit `post_session_message` never leave an empty `phase: 'trail'` streaming
- * row on the server that gets sealed as `"No response"`. Instead, `trail_events` are
- * attached directly to the final `post_session_message` call. A trail update carries
- * only the structured `trail_events` Activity is built from, never a `message` text
- * copy of the list.
+ * row on the server that gets sealed as `"No response"`. Instead, the hooks send the
+ * turn's steps as live updates (mirror-turn.mjs, including one just before a reply),
+ * and replies carry none. A trail update carries only the structured `trail_events`
+ * Activity is built from, never a `message` text copy of the list.
  */
 export async function streamTurnTrailIfChanged({
   transcriptPath,

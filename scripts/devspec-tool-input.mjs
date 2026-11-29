@@ -38,8 +38,8 @@ import {
   readTurnMarker,
   reconcileCompletedOwnedWork,
   recordNoticeReply,
+  flushTurnTrailBeforeReply,
   resolveHookConversationId,
-  streamTurnTrailIfChanged,
   writeExplicitReplyMarker,
 } from './mirror-turn.mjs'
 import { normalizeNoticeIds, postCanTakeTurnNotices } from './notice-reply.mjs'
@@ -222,13 +222,13 @@ function checkParkedParentAmbiguity(
 }
 
 /**
- * `onTrailShed`, when given, hears about a reply whose attached trail had to shed
- * steps to fit the hook's line (`fitTrailToHookLine`), with the whole list it was
- * trimmed from, so `runDevspecToolInput` can deliver that list before the reply goes.
+ * `onReplyTrail`, when given, hears about an explicit reply about to go out, with the
+ * turn's steps from the transcript, so `runDevspecToolInput` can send the ones DevSpec
+ * does not have yet as a live Activity update before the reply (the reply carries none).
  */
 export function prepareDevspecToolInput(
   input,
-  { env = process.env, home = os.homedir(), now = Date.now(), onTrailShed = null } = {},
+  { env = process.env, home = os.homedir(), now = Date.now(), onReplyTrail = null } = {},
 ) {
   if (!input || typeof input !== 'object') return {}
 
@@ -280,8 +280,8 @@ export function prepareDevspecToolInput(
   const connState = connectionId ? readStateFile(connectionId, connDir) : null
 
   let next = { ...toolInput }
-  // Set when this hook attaches the trail itself; a trail the model passed is never trimmed here.
-  let attachedTrail = null
+  // The turn's steps, for the live Activity update sent just before an explicit reply.
+  let replyTrail = null
   if (verb === 'post_session_message' && next.provenance_ref !== undefined) {
     delete next.provenance_ref
   }
@@ -410,10 +410,11 @@ export function prepareDevspecToolInput(
   //    record the explicit reply marker, stamp local-turn unbound flags when answering
   //    a local terminal prompt, stamp live mechanical telemetry (`agent_stats` and
   //    `model`) so LLM-guessed model names never override the host-reported model,
-  //    and automatically attach `trail_events` from the current turn's Antigravity
-  //    transcript if not already supplied. Only those structured steps are attached:
-  //    a reply never carries a text copy of the Activity list, so a `work_trail` the
-  //    model wrote itself is dropped (DevSpec builds Activity from `trail_events`).
+  //    and read the turn's steps from the Antigravity transcript for the live Activity
+  //    update `runDevspecToolInput` sends just before the reply. The reply itself
+  //    carries no Activity: steps reach DevSpec only as live updates, and DevSpec copies
+  //    the attempt's steps onto the finished reply, so `trail_events` or `work_trail`
+  //    the model put on the reply itself are dropped.
   if (
     verb === 'post_session_message' &&
     !noticeReply &&
@@ -465,36 +466,34 @@ export function prepareDevspecToolInput(
         }
       }
     }
-    if (next.work_trail !== undefined) {
+    if (next.work_trail !== undefined || next.trail_events !== undefined) {
       next = { ...next }
       delete next.work_trail
+      delete next.trail_events
     }
-    if (!next.trail_events) {
-      const tPath =
-        parseTranscriptPath(JSON.stringify(input)) ||
-        connState?.transcript_path ||
-        inferAntigravityTranscriptPath(conversationId || connState?.local_id)
-      if (tPath && fs.existsSync(tPath)) {
-        try {
-          const { events } = extractAntigravityTrailFromTranscript(
-            fs.readFileSync(tPath, 'utf8'),
-            {
-              sinceMs: turnMarker?.startedAt ?? null,
-              excludedRanges: turnMarker?.excludedRanges ?? [],
-              stopAtReply: true,
-              transcriptPath: tPath,
-            },
-          )
-          if (events.length > 0) {
-            next = { ...next, trail_events: events }
-            attachedTrail = { connectionId: targetConnId, events }
-          }
-        } catch {
-          /* non-fatal */
-        }
+    const tPath =
+      parseTranscriptPath(JSON.stringify(input)) ||
+      connState?.transcript_path ||
+      inferAntigravityTranscriptPath(conversationId || connState?.local_id)
+    if (targetConnId && tPath && fs.existsSync(tPath)) {
+      try {
+        const { events } = extractAntigravityTrailFromTranscript(
+          fs.readFileSync(tPath, 'utf8'),
+          {
+            sinceMs: turnMarker?.startedAt ?? null,
+            excludedRanges: turnMarker?.excludedRanges ?? [],
+            stopAtReply: true,
+            transcriptPath: tPath,
+          },
+        )
+        if (events.length > 0) replyTrail = { connectionId: targetConnId, events, connectionsDir: connDir }
+      } catch {
+        /* non-fatal */
       }
     }
   }
+
+  if (replyTrail && typeof onReplyTrail === 'function') onReplyTrail(replyTrail)
 
   // Check if anything changed
   const changed =
@@ -510,13 +509,6 @@ export function prepareDevspecToolInput(
           [argumentsKey || 'Arguments']: argumentsWasString ? JSON.stringify(args) : args,
         }
       : args
-  if (attachedTrail) {
-    const fitted = fitTrailToHookLine(next, wrapArgs)
-    next = fitted.args
-    if (fitted.shed > 0 && typeof onTrailShed === 'function') {
-      onTrailShed({ ...attachedTrail, shed: fitted.shed, connectionsDir: connDir })
-    }
-  }
   const finalOverwrite = wrapArgs(next)
 
   return {
@@ -532,114 +524,10 @@ export function prepareDevspecToolInput(
 /**
  * Antigravity reads each hook's stdout with Go's bufio.Scanner, whose default token
  * limit (bufio.MaxScanTokenSize) is 64 KiB: a longer line fails the hook ("token too
- * long") and the call goes out with nothing this hook stamped (item bbf7b679). The
- * trail attached to a session reply is the only part that grows without limit, so it
- * is the part that gives way, measured against the line actually written.
+ * long") and the call goes out with nothing this hook stamped (item bbf7b679). Measured
+ * against the line actually written.
  */
 export const HOOK_STDOUT_LIMIT_BYTES = 64 * 1024
-
-function hookLineBytes(overwrite) {
-  return Buffer.byteLength(`${JSON.stringify(toProtoPreToolResult({ decision: 'allow', overwrite }))}\n`, 'utf8')
-}
-
-/** The largest count in [0, total] that `fits`, given that fitting only gets easier as the count falls. */
-function largestFitting(total, fits) {
-  let low = 0
-  let high = total
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2)
-    if (fits(mid)) low = mid
-    else high = mid - 1
-  }
-  return low
-}
-
-/**
- * Fit an attached trail into the hook's one line (`HOOK_STDOUT_LIMIT_BYTES`), without
- * cutting any single step, and say how many steps were left off (`shed`). The newest
- * steps that fit stay on the reply; if not even one fits, it goes without
- * `trail_events`.
- *
- * Leaving steps off the reply loses none of them: when `shed` is above zero,
- * `runDevspecToolInput` first sends the turn's WHOLE list to DevSpec as a live
- * Activity update (`flushShedTrail`), a direct call the hook line does not limit.
- * The server merges trail events by `seq` and keeps every one it holds for the turn,
- * so the reply's shorter list merges into the complete one. Only when that update
- * does not land are the shed steps missing from DevSpec, and the hook then says so in
- * a `[devspec-trail]` line on stderr (a refused update is also kept in the
- * connection's trail refusal record) rather than dropping them unannounced.
- */
-export function fitTrailToHookLine(args, wrapArgs = (value) => value, limit = HOOK_STDOUT_LIMIT_BYTES) {
-  const fits = (candidate) => hookLineBytes(wrapArgs(candidate)) < limit
-  if (fits(args)) return { args, shed: 0 }
-  const events = Array.isArray(args.trail_events) ? args.trail_events : []
-  const withEvents = (kept) => {
-    const candidate = { ...args }
-    if (kept > 0) candidate.trail_events = events.slice(events.length - kept)
-    else delete candidate.trail_events
-    return candidate
-  }
-  const kept = largestFitting(events.length, (count) => fits(withEvents(count)))
-  return { args: withEvents(kept), shed: events.length - kept }
-}
-
-/**
- * How long the reply's forced Activity update (`flushShedTrail`) may take. Antigravity
- * gives this PreToolUse hook 10 seconds (`timeout` in hooks.json), and the hook writes
- * its answer only after the update returns, so a hook stopped at that limit writes
- * nothing and the reply goes out with nothing this hook stamped. The hook itself
- * measured about 0.06 s end to end here (node start, imports, stamping, writing the
- * line); 6 seconds for the update leaves 4 for that plus reading a long transcript.
- * An update that runs out of time is a failed update like any other. A test holds this
- * below the hooks.json limit.
- */
-export const TRAIL_FLUSH_TIMEOUT_MS = 6_000
-
-/**
- * Deliver the whole trail a reply had to shed steps from, before the reply goes out:
- * one forced `phase: 'trail'` update (mirror-turn.mjs `streamTurnTrailIfChanged` with
- * `flush`, so neither the throttle nor the unchanged-signature skip holds it back)
- * carrying every event and no `message`. If it does not land, the reply still goes
- * with the newest steps that fit, and one diagnostic line says how many steps DevSpec
- * is missing, against which limit, and why.
- */
-export async function flushShedTrail(
-  { connectionId, events, shed, connectionsDir },
-  { call, home, now = Date.now(), log = (line) => process.stderr.write(line) } = {},
-) {
-  let result
-  try {
-    const state = connectionId ? readStateFile(connectionId, connectionsDir) : null
-    result = await streamTurnTrailIfChanged(state, {
-      connectionsDir,
-      ...(call ? { call } : {}),
-      ...(home ? { home } : {}),
-      now,
-      flush: true,
-      events,
-      timeoutMs: TRAIL_FLUSH_TIMEOUT_MS,
-    })
-  } catch (err) {
-    result = { streamed: false, reason: 'flush_error', refusal: { message: err instanceof Error ? err.message : String(err) } }
-  }
-  if (!result?.streamed) {
-    try {
-      log(
-        `[devspec-trail] ${JSON.stringify({
-          reason: 'reply_trail_shed',
-          shed,
-          of: events.length,
-          limit_bytes: HOOK_STDOUT_LIMIT_BYTES,
-          flush: result?.reason ?? 'unknown',
-          ...(result?.refusal ? { refusal: result.refusal } : {}),
-        })}\n`,
-      )
-    } catch {
-      /* a diagnostic never costs the reply its stamping */
-    }
-  }
-  return result
-}
 
 export async function runDevspecToolInput(raw = '', options = {}) {
   let parsed = {}
@@ -648,14 +536,29 @@ export async function runDevspecToolInput(raw = '', options = {}) {
   } catch {
     return null
   }
-  let shedTrail = null
+  let replyTrail = null
   const out = prepareDevspecToolInput(parsed, {
     ...options,
-    onTrailShed: (shed) => {
-      shedTrail = shed
+    onReplyTrail: (trail) => {
+      replyTrail = trail
     },
   })
-  if (shedTrail) await flushShedTrail(shedTrail, options)
+  // The reply waits for its turn's last steps to reach DevSpec as a live Activity
+  // update (bounded by TRAIL_FLUSH_TIMEOUT_MS), and goes out whatever happens to it.
+  if (replyTrail) {
+    try {
+      const state = readStateFile(replyTrail.connectionId, replyTrail.connectionsDir)
+      await flushTurnTrailBeforeReply(state, replyTrail.events, {
+        connectionsDir: replyTrail.connectionsDir,
+        ...(options.call ? { call: options.call } : {}),
+        ...(options.home ? { home: options.home } : {}),
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.log ? { log: options.log } : {}),
+      })
+    } catch {
+      /* the reply goes out regardless */
+    }
+  }
   if (out && Object.keys(out).length > 0) return out
 
   // The agent's commits are noted by the git stand-in on its shell PATH, whatever the

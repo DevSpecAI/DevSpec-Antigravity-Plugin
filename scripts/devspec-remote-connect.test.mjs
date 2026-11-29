@@ -26,7 +26,6 @@ import {
   MAX_INLINE_WAKE_BYTES,
 } from './devspec-remote-listen.mjs'
 import { formatRoomStateJson, shouldAssertTurnOnPollerInboxWrite } from './devspec-remote-poll.mjs'
-import { fitTrailToHookLine, HOOK_STDOUT_LIMIT_BYTES, toProtoPreToolResult } from './devspec-tool-input.mjs'
 import { formatTiersForStartup, readTiersFor, storeTiers } from './instruction-tiers.mjs'
 import {
   buildListenerSpawnEnv,
@@ -1144,48 +1143,6 @@ describe('Wandering Otter zombie & Working status regression guards (item bbf7b6
     } finally {
       fs.rmSync(procRoot, { recursive: true, force: true })
     }
-  })
-
-  describe('fitTrailToHookLine (the 64 KiB line Antigravity reads from a hook)', () => {
-    const lineBytes = (args, wrap = (value) => value) =>
-      Buffer.byteLength(`${JSON.stringify(toProtoPreToolResult({ decision: 'allow', overwrite: wrap(args) }))}\n`, 'utf8')
-    const thinking = (seq, chars) => ({ seq, kind: 'thinking', label: `Step ${seq}`, text: `t${seq} `.padEnd(chars, 'x') })
-
-    it('passes a trail that fits through untouched, long steps included, and sheds nothing', () => {
-      const args = { message: 'Done.', trail_events: [thinking(1, 3_000)] }
-      const fitted = fitTrailToHookLine(args)
-      assert.deepEqual(fitted.args, args)
-      assert.equal(fitted.shed, 0)
-    })
-
-    it('leaves out the oldest whole events first, never cuts a step, and reports how many it left out', () => {
-      const events = Array.from({ length: 80 }, (_, idx) => thinking(idx + 1, 3_500))
-      const args = { message: 'Done.', trail_events: events }
-      const { args: fitted, shed } = fitTrailToHookLine(args)
-      assert.ok(lineBytes(fitted) < HOOK_STDOUT_LIMIT_BYTES)
-      assert.ok(fitted.trail_events.length > 0 && fitted.trail_events.length < events.length)
-      assert.equal(shed, events.length - fitted.trail_events.length)
-      assert.equal(fitted.trail_events.at(-1).seq, 80, 'the newest step is kept')
-      for (const event of fitted.trail_events) assert.deepEqual(event, events[event.seq - 1])
-      assert.equal(fitted.message, 'Done.')
-    })
-
-    it('measures the line as written, including a stringified Arguments wrapper', () => {
-      const wrap = (value) => ({ ServerName: 'devspec', ToolName: 'post_session_message', Arguments: JSON.stringify(value) })
-      const events = Array.from({ length: 60 }, (_, idx) => thinking(idx + 1, 2_000))
-      const { args: fitted, shed } = fitTrailToHookLine({ message: 'Done.', trail_events: events }, wrap)
-      assert.ok(lineBytes(fitted, wrap) < HOOK_STDOUT_LIMIT_BYTES)
-      assert.ok(shed > 0)
-    })
-
-    it('sends the reply without trail_events when not even one event fits, reports them all as shed, and never adds a text trail', () => {
-      const events = [thinking(1, 70_000)]
-      const { args: fitted, shed } = fitTrailToHookLine({ message: 'Done.', complete_turn: true, trail_events: events })
-      assert.ok(lineBytes(fitted) < HOOK_STDOUT_LIMIT_BYTES)
-      assert.deepEqual(fitted, { message: 'Done.', complete_turn: true })
-      assert.equal(shed, 1)
-      assert.equal('work_trail' in fitted, false)
-    })
   })
 
   it('v0.16.0: renderStatusLine shows local (/devspec-remote to connect) · <Project> when opened in a DevSpec project before /devspec-remote is run', async () => {

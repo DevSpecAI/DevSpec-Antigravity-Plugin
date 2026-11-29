@@ -3613,14 +3613,17 @@ function recordTrailRefusalState(connectionId, connectionsDir, { startedAt, now,
  * orphaned `"No response"` bubbles. The update carries only the structured
  * `trail_events` Activity is built from: no `message`, so no text copy of the list.
  *
- * `flush: true` is the reply's forced update (devspec-tool-input.mjs): PreToolUse
- * sends the turn's whole list here, as a direct call with no hook-line limit, just
- * before the reply it has had to trim to fit that line goes out. It skips only what
- * a forced update must: the `.explicit-reply` check (that hook has just marked the
- * reply it precedes), the unchanged-signature skip and the throttle. Every turn-kind
- * gate still applies. `events` passes the already-extracted list, so the update
- * carries exactly what the reply was trimmed from and the transcript is not read
- * again. `timeoutMs` lets the hook keep the call inside its own time limit.
+ * `flush: true` is the update sent just before a reply (`flushTurnTrailBeforeReply`),
+ * so the turn's last steps land before the reply closes the attempt; replies carry no
+ * Activity of their own. It skips only the `.explicit-reply` check (PreToolUse has just
+ * marked the reply it precedes) and the throttle. An unchanged trail is still not
+ * posted, and every turn-kind gate still applies. `events` passes the already-extracted
+ * list, so the transcript is not read again. `endedTurn` (`{ marker, lastDelivery }`)
+ * is for Stop, which has already cleared the turn: it supplies the marker and the
+ * turn's last delivery record as read before they were cleared, and nothing is
+ * recorded afterwards because the turn is over. `timeoutMs` lets a hook keep the call
+ * inside its own time limit. A refused update reports how many of its steps DevSpec
+ * had not yet received (`undelivered`).
  */
 export async function streamTurnTrailIfChanged(
   state,
@@ -3632,6 +3635,7 @@ export async function streamTurnTrailIfChanged(
     home = os.homedir(),
     flush = false,
     events = null,
+    endedTurn = null,
     timeoutMs = TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
   } = {},
 ) {
@@ -3642,7 +3646,7 @@ export async function streamTurnTrailIfChanged(
   if (!flush && fs.existsSync(explicitReplyMarkerPath(connectionId, connectionsDir))) {
     return { streamed: false, reason: 'explicit_reply_already_sent' }
   }
-  const marker = readTurnMarker(connectionId, connectionsDir)
+  const marker = endedTurn ? endedTurn.marker : readTurnMarker(connectionId, connectionsDir)
   if (!marker || marker.held) {
     return { streamed: false, reason: 'no_active_turn' }
   }
@@ -3706,19 +3710,26 @@ export async function streamTurnTrailIfChanged(
 
   const stateFile = trailStatePath(connectionId, connectionsDir)
   let prev = null
-  try {
-    prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-  } catch {
-    prev = null
+  if (endedTurn) {
+    prev = asPlainRecord(endedTurn.lastDelivery)
+  } else {
+    try {
+      prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    } catch {
+      prev = null
+    }
   }
-  if (!flush && prev && prev.startedAt === marker.startedAt) {
-    if (prev.signature === trail.signature) {
+  const sameTurnPrev = prev && prev.startedAt === marker.startedAt ? prev : null
+  if (sameTurnPrev) {
+    if (sameTurnPrev.signature === trail.signature) {
       return { streamed: false, reason: 'unchanged' }
     }
-    if (typeof prev.lastSentAt === 'number' && now - prev.lastSentAt < minIntervalMs) {
+    if (!flush && typeof sameTurnPrev.lastSentAt === 'number' && now - sameTurnPrev.lastSentAt < minIntervalMs) {
       return { streamed: false, reason: 'throttled' }
     }
   }
+  const deliveredCount = Number.isInteger(sameTurnPrev?.eventCount) ? sameTurnPrev.eventCount : 0
+  const undelivered = Math.max(0, trail.events.length - deliveredCount)
 
   const credential = connectionCredential(state)
   if (!credential) return { streamed: false, reason: 'no_auth_token' }
@@ -3760,7 +3771,7 @@ export async function streamTurnTrailIfChanged(
       reason: 'server_refused',
       refusal,
     })
-    return { streamed: false, reason: 'server_refused', refusal }
+    return { streamed: false, reason: 'server_refused', refusal, undelivered }
   }
   const outcome = parseTrailPostOutcome(res, secrets)
   if (!outcome.ok) {
@@ -3770,27 +3781,103 @@ export async function streamTurnTrailIfChanged(
       reason: outcome.reason,
       refusal: outcome.refusal,
     })
-    return { streamed: false, reason: outcome.reason, refusal: outcome.refusal }
+    return { streamed: false, reason: outcome.reason, refusal: outcome.refusal, undelivered }
   }
 
   try {
-    ensurePrivateDir(connectionsDir)
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        startedAt: marker.startedAt,
-        signature: trail.signature,
-        lastSentAt: now,
-        eventCount: trail.events.length,
-      }),
-      { mode: 0o600 },
-    )
+    // A turn Stop has already ended has no later update to compare against.
+    if (!endedTurn) {
+      ensurePrivateDir(connectionsDir)
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          startedAt: marker.startedAt,
+          signature: trail.signature,
+          lastSentAt: now,
+          eventCount: trail.events.length,
+        }),
+        { mode: 0o600 },
+      )
+    }
     fs.rmSync(trailRefusalPath(connectionId, connectionsDir), { force: true })
   } catch {
     /* non-fatal */
   }
 
   return { streamed: true, eventCount: trail.events.length, signature: trail.signature }
+}
+
+/**
+ * How long the Activity update sent just before a reply (`flushTurnTrailBeforeReply`)
+ * may take. The reply waits for it, and both hooks that send one have a hard limit:
+ * PreToolUse gets 10 seconds (`timeout` in hooks.json) and writes its answer only after
+ * the update returns, so a hook stopped at that limit writes nothing and the reply goes
+ * out with nothing it stamped; Stop gets 30 seconds, shared with the fallback reply,
+ * commit reports, the idle heartbeat and the turn's completion. The PreToolUse hook
+ * itself measured about 0.06 s end to end here (node start, imports, stamping, writing
+ * the line); 6 seconds for the update leaves 4 for that plus reading a long transcript.
+ * An update that runs out of time is a failed delivery like any other. A test holds
+ * this below the hooks.json limits.
+ */
+export const TRAIL_FLUSH_TIMEOUT_MS = 6_000
+
+/**
+ * Send the turn's not-yet-delivered steps as one live Activity update just before a
+ * reply goes out (an explicit reply in PreToolUse, or Stop's fallback reply), so they
+ * land before the reply closes the attempt; DevSpec copies the attempt's steps onto
+ * the finished reply, which carries none itself. Nothing new since the last delivery
+ * means no call. The reply goes out whatever happens here: a refused, thrown or
+ * timed-out update writes one `[devspec-trail]` line saying how many steps DevSpec
+ * did not receive and why. Turns the live stream does not post for (notices, check
+ * jobs, automations, background continuations) are gated exactly as they are there.
+ */
+export async function flushTurnTrailBeforeReply(
+  state,
+  events,
+  {
+    connectionsDir = CONNECTIONS_DIR,
+    call = mcpToolsCall,
+    home = os.homedir(),
+    now = Date.now(),
+    endedTurn = null,
+    log = (line) => process.stderr.write(line),
+  } = {},
+) {
+  let result
+  try {
+    result = await streamTurnTrailIfChanged(state, {
+      connectionsDir,
+      call,
+      home,
+      now,
+      flush: true,
+      events,
+      endedTurn,
+      timeoutMs: TRAIL_FLUSH_TIMEOUT_MS,
+    })
+  } catch (err) {
+    result = {
+      streamed: false,
+      reason: 'flush_error',
+      refusal: { message: err instanceof Error ? err.message : String(err) },
+      undelivered: Array.isArray(events) ? events.length : 0,
+    }
+  }
+  if (!result?.streamed && result?.refusal) {
+    try {
+      log(
+        `[devspec-trail] ${JSON.stringify({
+          reason: 'pre_reply_flush_failed',
+          undelivered: result.undelivered ?? (Array.isArray(events) ? events.length : 0),
+          flush: result.reason,
+          refusal: result.refusal,
+        })}\n`,
+      )
+    } catch {
+      /* a diagnostic never holds up the reply */
+    }
+  }
+  return result
 }
 
 /**
@@ -4668,6 +4755,9 @@ export async function handleMirrorTurn(
       // instead of scraping notice-only text as the command reply (decision 02f4ce2b).
 
       let hadStreamedTrail = false
+      // The turn's last Activity delivery, kept for the fallback reply's flush below:
+      // clearing the turn removes the record.
+      let lastTrailDelivery = null
       try {
         const tsRaw = JSON.parse(
           fs.readFileSync(trailStatePath(connectionId, connectionsDir), 'utf8'),
@@ -4675,6 +4765,7 @@ export async function handleMirrorTurn(
         hadStreamedTrail = Boolean(
           tsRaw && typeof marker?.startedAt === 'number' && tsRaw.startedAt === marker.startedAt,
         )
+        if (hadStreamedTrail) lastTrailDelivery = tsRaw
       } catch {
         hadStreamedTrail = false
       }
@@ -4709,10 +4800,11 @@ export async function handleMirrorTurn(
 
       // Session fallback reply: if this turn ran on an attached session (either a remote wake
       // OR a local terminal prompt mirrored to the session) and the agent ended the turn
-      // without calling post_session_message, extract the assistant's final response +
-      // the turn's structured trail_events from the transcript and post them so the session
-      // room never misses the reply or leaves an open streaming trail bubble as "No response".
-      // The reply carries no text copy of the Activity list (no work_trail).
+      // without calling post_session_message, extract the assistant's final response from
+      // the transcript and post it so the session room never misses the reply or leaves an
+      // open streaming trail bubble as "No response". The turn's not-yet-delivered steps go
+      // first as a live Activity update (flushTurnTrailBeforeReply); the reply itself carries
+      // no Activity (no trail_events, no work_trail): DevSpec copies the attempt's steps onto it.
       const isAutomationTurn =
         workSubjectFromMarker(marker, { localTurn: state?.local_turn })?.kind === 'automation_run'
       const isRemoteTurn = Boolean(marker?.remoteTurn || parsedHookInput?.remote_turn === true)
@@ -4829,6 +4921,13 @@ export async function handleMirrorTurn(
             ? `Completed ${trail.events.length} step${trail.events.length === 1 ? '' : 's'}.`
             : null)
         if (rawStopText) {
+          if (trail.events.length > 0) {
+            await flushTurnTrailBeforeReply(state, trail.events, {
+              connectionsDir,
+              call,
+              endedTurn: { marker, lastDelivery: lastTrailDelivery },
+            })
+          }
           const telemetry = connectionId ? readConnectionTelemetry(connectionId) : null
           const fallbackArgs = {
             connection_id: connectionId,
@@ -4842,7 +4941,6 @@ export async function handleMirrorTurn(
                   local_turn: true,
                 }
               : {}),
-            ...(trail.events.length > 0 ? { trail_events: trail.events } : {}),
             ...(telemetry ? { agent_stats: telemetry } : {}),
             ...(telemetry?.model?.id
               ? {
