@@ -1811,10 +1811,20 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.deepEqual(currentTurnNoticeIds(connId, { dir: connectionsDir }), [noticeId])
       assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), null)
 
-      // 3. Mid-turn (no Stop in between), task-415 finishes and transcript gets its SYSTEM_MESSAGE + a real model step.
+      // 3. While the notice pause is open the agent looks into the notice (a step that
+      //    must stay out of the room task's Activity), then task-415 finishes and
+      //    Antigravity hands its result to the model.
       const steps = [
         {
           step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0 + 3000).toISOString(),
+          thinking: 'Investigating the quiet deploy notice first.',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/quiet-deploy-log.txt' } }],
+        },
+        {
+          step_index: 2,
           source: 'SYSTEM',
           type: 'SYSTEM_MESSAGE',
           created_at: new Date(t0 + 4000).toISOString(),
@@ -1837,12 +1847,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
         }),
       )
 
-      // 4. Mid-turn PreInvocation fires when Antigravity delivers the parent task's
-      //    completion notification while the for_the_record notice pause is still active:
-      //    it MUST NOT prematurely end the quiet notice pause (02f4ce2b, a2d9f38f), and
-      //    PreInvocation injects the exact `devspec-serve-request.mjs resume` hint.
+      // 4. The model NEVER runs `devspec-serve-request.mjs resume` (item ceefb671). The
+      //    PreInvocation that hands it task-415's result restores the room task by
+      //    itself, because the pause held only a for-the-record notice, and tells the
+      //    model so instead of asking it to run a command.
       const { runPreInvocation } = await import('./pre-invocation.mjs')
-      const { resumeParentMain } = await import('./devspec-serve-request.mjs')
+      const { AUTO_RESUMED_MESSAGE } = await import('./mirror-turn.mjs')
       const preOut = await runPreInvocation(
         JSON.stringify({ conversationId: convId, transcriptPath }),
         {
@@ -1854,72 +1864,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
           recall: async () => null,
         },
       )
-      assert.ok(
-        preOut?.injectSteps?.some((s) => String(s.ephemeralMessage || '').includes('resume --connection-id')),
-        'expected PreInvocation to inject the explicit resume command when parent finished during quiet notice',
-      )
-
-      // Still parked while the agent finishes investigating the quiet notice!
-      const stillParked = readTurnMarker(connId, connectionsDir)
-      assert.ok(stillParked.heldParent)
-      assert.equal(stillParked.otherWake, false)
-      assert.deepEqual(stillParked.recordNoticeIds, [noticeId])
-      assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), null)
-
-      // 4b. A quiet notice investigation step running after task-415 finished MUST NOT
-      //     stream into the room's command trail while the notice pause is open (02f4ce2b,
-      //     a2d9f38f): the command's turn is the only one DevSpec has open, so the step is
-      //     withheld, and logged rather than dropped silently (item 69b72464).
-      const noticeStepAt = Date.now()
-      fs.appendFileSync(
-        transcriptPath,
-        JSON.stringify({
-          step_index: 2,
-          source: 'MODEL',
-          type: 'PLANNER_RESPONSE',
-          created_at: new Date(noticeStepAt).toISOString(),
-          thinking: 'Investigating the quiet deploy notice first.',
-          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/quiet-deploy-log.txt' } }],
-        }) + '\n',
-      )
-      const quietTrailCalls = []
-      const quietLog = []
-      const quietTrailRes = await streamTurnTrailIfChanged(
-        {
-          connection_id: connId,
-          session_id: sessId,
-          agent_name: 'Antigravity',
-          transcript_path: transcriptPath,
-          mcp_url: 'https://example.invalid/api/mcp',
-          token: 'test-token',
-        },
-        {
-          connectionsDir,
-          call: async (req) => {
-            quietTrailCalls.push(req)
-            return { ok: true }
-          },
-          log: (line) => quietLog.push(line),
-        },
-      )
-      assert.equal(quietTrailRes.streamed, false)
-      assert.equal(quietTrailRes.reason, 'unchanged')
-      assert.equal(quietTrailCalls.length, 0)
-      assert.equal(quietLog.length, 1)
-      const withheldLine = JSON.parse(quietLog[0].replace(/^\[devspec-trail\] /, ''))
-      assert.equal(withheldLine.reason, 'pause_steps_withheld')
-      assert.equal(withheldLine.withheld, 1)
-
-      // 4c. Once done with the quiet notice, the agent runs `devspec-serve-request.mjs resume`:
-      //     immediately restores heldParent + reqId and excludes the entire pause window!
-      const resumeAt = noticeStepAt + 500
-      const resumeRes = resumeParentMain(['resume', '--connection-id', connId], {
-        dir: connectionsDir,
-        now: resumeAt,
-      })
-      assert.equal(resumeRes.ok, true)
-      assert.equal(resumeRes.resumed, true)
-      assert.equal(resumeRes.request_ref, reqId)
+      const injected = (preOut?.injectSteps ?? []).map((s) => String(s.ephemeralMessage || ''))
+      assert.ok(injected.includes(AUTO_RESUMED_MESSAGE), 'the model is told its room task is back')
+      assert.equal(injected.some((m) => m.includes('resume --connection-id')), false, 'no command is asked of the model')
 
       const restored = readTurnMarker(connId, connectionsDir)
       assert.equal(restored.heldParent, null)
@@ -1928,6 +1875,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(currentTurnNoticeIds(connId, { dir: connectionsDir }), null)
       assert.equal(isCurrentTurnRoutine(connId, { dir: connectionsDir }), false)
       assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), reqId)
+      const resumeAt = restored.resumedFromPauseAt
+      assert.ok(resumeAt >= t0 + 4000, 'the whole pause, up to the hand-back, is excluded')
 
       // 5. The agent rolls straight into resumed parent work after restoration, and
       //    live trail streaming succeeds (not suppressed as 'notice_turn') while
@@ -2003,6 +1952,42 @@ describe('Antigravity native hook payload & transcript handling', () => {
       )
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('never hands a room task back by itself when its pause holds a notice that needs a person (ceefb671)', async () => {
+    const { recordOwnedEnd, recordOwnedLaunch, recordTurnWake, autoResumeForTheRecordPause, isForTheRecordOnlyPause } = await import('./mirror-turn.mjs')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-ceefb671-'))
+    try {
+      const connId = 'ceefb671-0000-4000-8000-000000000001'
+      const t0 = Date.now() - 10_000
+      const pause = (audience, noticeId) => {
+        writeTurnMarker(connId, { startedAt: t0, remoteTurn: true, otherWake: true, held: true }, tmpDir)
+        recordOwnedLaunch(connId, { id: 'conv-c/task-1', kind: 'command', label: 'Tests' }, { dir: tmpDir, now: t0 + 100 })
+        recordTurnWake(
+          connId,
+          { type: 'canonical_system_notices', execute_notice_ids: [noticeId], ingress: { system_notices: [{ notice_id: noticeId, audience }] } },
+          tmpDir,
+          t0 + 1000,
+        )
+        recordOwnedEnd(connId, 'conv-c/task-1', { dir: tmpDir, now: t0 + 2000 })
+        return readTurnMarker(connId, tmpDir)
+      }
+
+      const personPause = pause('needs_person', 'ceefb671-0000-4000-8000-0000000000aa')
+      assert.equal(isForTheRecordOnlyPause(personPause), false)
+      assert.equal(autoResumeForTheRecordPause(connId, personPause, { dir: tmpDir, now: t0 + 3000 }).restored, false)
+      assert.ok(readTurnMarker(connId, tmpDir).heldParent, 'still parked until the documented resume step')
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+      fs.mkdirSync(tmpDir, { recursive: true })
+
+      // The same pause with only a for-the-record notice comes back by itself.
+      const recordPause = pause('for_the_record', 'ceefb671-0000-4000-8000-0000000000bb')
+      assert.equal(isForTheRecordOnlyPause(recordPause), true)
+      assert.equal(autoResumeForTheRecordPause(connId, recordPause, { dir: tmpDir, now: t0 + 3000 }).restored, true)
+      assert.equal(readTurnMarker(connId, tmpDir).heldParent, null)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
