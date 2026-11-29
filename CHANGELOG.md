@@ -1,11 +1,21 @@
 # Changelog
 
-## 0.29.12
+## 0.29.15
 
 - **Activity is a live stream of steps; replies carry none.** Your agent's steps now reach DevSpec only as live Activity updates sent while it works, each carrying just the structured steps Activity is built from (no `message`, no text copy of the list). Replies, including the fallback reply posted when a turn ends without one, carry no Activity at all: just before a reply goes out, the plugin sends any steps DevSpec does not have yet as one last live update, so they land before the reply closes the turn, and DevSpec shows the turn's steps with the finished reply. When every step has already been sent, no extra call is made. Steps or a `work_trail` the agent puts on a reply itself are dropped.
 - **Nothing is trimmed to fit a reply.** Replies no longer have to squeeze a long Activity list into Antigravity's 64 KiB hook line. A reply waits at most 6 seconds for the last live update; if that update is refused or times out, the reply still goes out and the plugin writes one `[devspec-trail]` line saying how many steps DevSpec did not receive and why.
 - Requires a DevSpec server that accepts Activity-only updates (a live update with no `message`).
 - Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.14
+
+- **Dependency updates follow DevSpec's current rules.** When your agent handles a dependency update, including a Dependabot or Renovate pull request, a check after it goes live, or an update held back, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.
+- The dependency review and inventory tool shapes now include every field DevSpec currently accepts.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.13
+
+Related rooms appear once in the room file with their optional match reason. Unreadable reference data no longer blocks a room message.
 
 ## 0.29.11
 

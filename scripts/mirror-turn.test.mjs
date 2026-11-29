@@ -753,7 +753,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('extracts Pi-style thinking/tool/domain/subagent trail events without command obfuscation, streams mid-turn phase:trail, and finalizes cleanly on Stop', async () => {
+  it('extracts Pi-style tool/domain/subagent trail events with shell commands summarised, streams mid-turn phase:trail, and finalizes cleanly on Stop', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pi-trail-'))
     try {
       const connId = '88888888-9999-4aaa-8bbb-cccccccccccc'
@@ -834,7 +834,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(bashEv.kind, 'tool')
       assert.equal(bashEv.name, 'bash')
       assert.equal(bashEv.status, 'ok')
-      // A shell call is summarized to its leading command (no raw operands sent)
+      // Decision 0c496777: Activity carries the program and safe subcommand, never the raw operands
       assert.equal(bashEv.args, 'git status')
       assert.equal(bashEv.result, 'Checking git status')
 
@@ -854,6 +854,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(subEv.children[0].agent, 'Test Runner')
       assert.equal(subEv.children[0].status, 'running')
 
+      assert.equal(JSON.stringify(extracted.events).includes('--short'), false, 'raw operands are not sent')
       assert.equal(JSON.stringify(extracted.events).includes('dvs_secret123456789'), false, 'the token is redacted from every event')
 
       // Stream mid-turn trail via streamTurnTrailIfChanged
@@ -1105,6 +1106,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
         trailPosts[0].arguments.trail_events.map((e) => [e.kind, e.name, e.args]),
         [['tool', 'bash', 'git status']],
       )
+      assert.equal(JSON.stringify(trailPosts[0].arguments.trail_events).includes('--porcelain'), false)
 
       // 3. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
       calls.length = 0

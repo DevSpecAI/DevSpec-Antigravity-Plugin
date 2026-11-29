@@ -52,4 +52,4 @@ When a check finds that a task you wrote duplicates another, resolve it then and
 
 ## Dependency updates
 
-A Dependabot or Renovate pull request that changes only dependency files needs no task. Read the release notes for every version the update skips, check any changed requirements, and run the project's checks on it; then record what you read, ran and saw with `record_dependency_review` on its pull request, naming the commit you reviewed, with `merge_when_cleared: true` to let it merge once DevSpec's check and the other required checks pass. Record again after any push. An update you decide to hold back is not reviewed there: record it as a dependency judgement. When `record_dependency_review` refuses a pull request, its reason says why; one it will not take is ordinary work, tracked with a task like any other change.
+For any dependency update, follow `core.handle-dependency-updates` and the `dependency_contract` section of `devspec://product/implementation-contract`, and act on what `record_dependency_review` and the inventory tools return.
