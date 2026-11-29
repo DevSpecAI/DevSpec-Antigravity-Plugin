@@ -1955,6 +1955,42 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
+  it('never hands a room task back by itself when its pause holds a notice that needs a person (ceefb671)', async () => {
+    const { recordOwnedEnd, recordOwnedLaunch, recordTurnWake, autoResumeForTheRecordPause, isForTheRecordOnlyPause } = await import('./mirror-turn.mjs')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-ceefb671-'))
+    try {
+      const connId = 'ceefb671-0000-4000-8000-000000000001'
+      const t0 = Date.now() - 10_000
+      const pause = (audience, noticeId) => {
+        writeTurnMarker(connId, { startedAt: t0, remoteTurn: true, otherWake: true, held: true }, tmpDir)
+        recordOwnedLaunch(connId, { id: 'conv-c/task-1', kind: 'command', label: 'Tests' }, { dir: tmpDir, now: t0 + 100 })
+        recordTurnWake(
+          connId,
+          { type: 'canonical_system_notices', execute_notice_ids: [noticeId], ingress: { system_notices: [{ notice_id: noticeId, audience }] } },
+          tmpDir,
+          t0 + 1000,
+        )
+        recordOwnedEnd(connId, 'conv-c/task-1', { dir: tmpDir, now: t0 + 2000 })
+        return readTurnMarker(connId, tmpDir)
+      }
+
+      const personPause = pause('needs_person', 'ceefb671-0000-4000-8000-0000000000aa')
+      assert.equal(isForTheRecordOnlyPause(personPause), false)
+      assert.equal(autoResumeForTheRecordPause(connId, personPause, { dir: tmpDir, now: t0 + 3000 }).restored, false)
+      assert.ok(readTurnMarker(connId, tmpDir).heldParent, 'still parked until the documented resume step')
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+      fs.mkdirSync(tmpDir, { recursive: true })
+
+      // The same pause with only a for-the-record notice comes back by itself.
+      const recordPause = pause('for_the_record', 'ceefb671-0000-4000-8000-0000000000bb')
+      assert.equal(isForTheRecordOnlyPause(recordPause), true)
+      assert.equal(autoResumeForTheRecordPause(connId, recordPause, { dir: tmpDir, now: t0 + 3000 }).restored, true)
+      assert.equal(readTurnMarker(connId, tmpDir).heldParent, null)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('keeps standalone for_the_record notices and check-job turns silent with no heldParent (972c8895)', async () => {
     const {
       currentTurnNoticeIds,
