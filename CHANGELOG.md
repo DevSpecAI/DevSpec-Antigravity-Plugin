@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.29.13
+
+Related rooms appear once in the room file with their optional match reason. Unreadable reference data no longer blocks a room message.
+
 ## 0.29.11
 
 - **DevSpec now shows live working state and what your agent is working on for every kind of wake.** When your agent is woken by a DevSpec notice (such as a broken pull-request requirement or unlinked commit review), a check job, an automation run, a room command, or a prompt typed in the terminal, the plugin now reports its exact active subject and advancing progress on live updates, keepalives, and pickups — without ever starting a room message waiting behind it. When the turn finishes, it clears the active subject cleanly on the live idle beat.
