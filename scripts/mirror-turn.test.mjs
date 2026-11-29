@@ -1761,7 +1761,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
 
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-972c8895-'))
     try {
-      const connectionsDir = path.join(tmpHome, 'connections')
+      const connectionsDir = path.join(tmpHome, '.devspec', 'remote-control', 'connections')
       const legacyPath = path.join(tmpHome, 'legacy.json')
       fs.mkdirSync(connectionsDir, { recursive: true })
       const connId = '972c8895-0000-4000-8000-000000000001'
@@ -1811,20 +1811,10 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.deepEqual(currentTurnNoticeIds(connId, { dir: connectionsDir }), [noticeId])
       assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), null)
 
-      // 3. While the notice pause is open the agent looks into the notice (a step that
-      //    must stay out of the room task's Activity), then task-415 finishes and
-      //    Antigravity hands its result to the model.
+      // 3. task-415 finishes and Antigravity hands its result to the model.
       const steps = [
         {
           step_index: 1,
-          source: 'MODEL',
-          type: 'PLANNER_RESPONSE',
-          created_at: new Date(t0 + 3000).toISOString(),
-          thinking: 'Investigating the quiet deploy notice first.',
-          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/quiet-deploy-log.txt' } }],
-        },
-        {
-          step_index: 2,
           source: 'SYSTEM',
           type: 'SYSTEM_MESSAGE',
           created_at: new Date(t0 + 4000).toISOString(),
@@ -1847,27 +1837,54 @@ describe('Antigravity native hook payload & transcript handling', () => {
         }),
       )
 
-      // 4. The model NEVER runs `devspec-serve-request.mjs resume` (item ceefb671). The
-      //    PreInvocation that hands it task-415's result restores the room task by
-      //    itself, because the pause held only a for-the-record notice, and tells the
-      //    model so instead of asking it to run a command.
+      // 4. The result arriving does NOT hand the task back (item ceefb671, option 1):
+      //    the agent may still be doing what the notice needs (decisions 3839fbf6,
+      //    6459a009). PreInvocation says nothing needs running and what brings it back.
       const { runPreInvocation } = await import('./pre-invocation.mjs')
-      const { AUTO_RESUMED_MESSAGE } = await import('./mirror-turn.mjs')
+      const { FOR_THE_RECORD_PAUSE_HINT } = await import('./mirror-turn.mjs')
       const preOut = await runPreInvocation(
         JSON.stringify({ conversationId: convId, transcriptPath }),
-        {
-          env: {},
-          home: tmpHome,
-          connectionsDir,
-          legacyPath,
-          call: async () => ({ ok: true }),
-          recall: async () => null,
-        },
+        { env: {}, home: tmpHome, connectionsDir, legacyPath, call: async () => ({ ok: true }), recall: async () => null },
       )
       const injected = (preOut?.injectSteps ?? []).map((s) => String(s.ephemeralMessage || ''))
-      assert.ok(injected.includes(AUTO_RESUMED_MESSAGE), 'the model is told its room task is back')
+      assert.ok(injected.includes(FOR_THE_RECORD_PAUSE_HINT))
       assert.equal(injected.some((m) => m.includes('resume --connection-id')), false, 'no command is asked of the model')
+      const stillParked = readTurnMarker(connId, connectionsDir)
+      assert.ok(stillParked.heldParent)
+      assert.deepEqual(stillParked.recordNoticeIds, [noticeId])
+      assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), null)
 
+      // 4b. Notice work done AFTER the result stays out of the room task's Activity.
+      const noticeStepAt = Date.now()
+      fs.appendFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(noticeStepAt).toISOString(),
+          thinking: 'Fixing the build the quiet deploy notice is about.',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/quiet-deploy-log.txt' } }],
+        }) + '\n',
+      )
+      const quietTrailCalls = []
+      const quietLog = []
+      const quietTrailRes = await streamTurnTrailIfChanged(
+        { connection_id: connId, session_id: sessId, agent_name: 'Antigravity', transcript_path: transcriptPath, mcp_url: 'https://example.invalid/api/mcp', token: 'test-token' },
+        { connectionsDir, call: async (req) => { quietTrailCalls.push(req); return { ok: true } }, log: (line) => quietLog.push(line) },
+      )
+      assert.equal(quietTrailRes.streamed, false)
+      assert.equal(quietTrailCalls.length, 0)
+      assert.equal(JSON.parse(quietLog[0].replace(/^\[devspec-trail\] /, '')).reason, 'pause_steps_withheld')
+
+      // 4c. The model NEVER runs resume. Its first move for the room task, posting the
+      //     room task's answer, hands the task back before the message goes.
+      const { prepareDevspecToolInput } = await import('./devspec-tool-input.mjs')
+      const resumeAt = noticeStepAt + 500
+      prepareDevspecToolInput(
+        { conversationId: convId, transcriptPath, tool_name: 'mcp_devspec_post_session_message', tool_input: { message: 'Tests passed.' } },
+        { home: tmpHome, env: {}, now: resumeAt },
+      )
       const restored = readTurnMarker(connId, connectionsDir)
       assert.equal(restored.heldParent, null)
       assert.equal(restored.otherWake, true)
@@ -1875,8 +1892,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(currentTurnNoticeIds(connId, { dir: connectionsDir }), null)
       assert.equal(isCurrentTurnRoutine(connId, { dir: connectionsDir }), false)
       assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), reqId)
-      const resumeAt = restored.resumedFromPauseAt
-      assert.ok(resumeAt >= t0 + 4000, 'the whole pause, up to the hand-back, is excluded')
+      assert.ok(restored.resumedFromPauseAt >= resumeAt, 'everything up to that move, notice work included, stays excluded')
 
       // 5. The agent rolls straight into resumed parent work after restoration, and
       //    live trail streaming succeeds (not suppressed as 'notice_turn') while
@@ -1917,38 +1933,21 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.ok(JSON.stringify(trailCall.arguments.trail_events).includes('app.ts'))
       assert.equal(JSON.stringify(trailCall.arguments.trail_events).includes('quiet-deploy-log.txt'), false)
 
-      // 6. When the resumed room task finishes without calling post_session_message,
-      //    Stop posts the fallback reply instead of suppressing it as a notice turn.
-      steps.push({
-        step_index: 3,
-        source: 'MODEL',
-        type: 'PLANNER_RESPONSE',
-        created_at: new Date(Date.now() + 1000).toISOString(),
-        content: 'All tests passed and the room task is finished.',
-      })
-      fs.writeFileSync(transcriptPath, steps.map((s) => JSON.stringify(s)).join('\n') + '\n')
+      // 6. The model answered the room task itself, so Stop posts no fallback reply of
+      //    its own, and never one made of the notice work.
       const stopCalls = []
-      await handleMirrorTurn(
-        'stop',
-        JSON.stringify({ conversationId: convId, transcriptPath }),
-        {
-          env: {},
-          connectionsDir,
-          legacyPath,
-          call: async (req) => {
-            stopCalls.push(req)
-            return { ok: true }
-          },
+      await handleMirrorTurn('stop', JSON.stringify({ conversationId: convId, transcriptPath }), {
+        env: {},
+        connectionsDir,
+        legacyPath,
+        call: async (req) => {
+          stopCalls.push(req)
+          return { ok: true }
         },
-      )
+      })
       assert.equal(
-        stopCalls.some(
-          (c) =>
-            c.name === 'post_session_message' &&
-            c.arguments.complete_turn === true &&
-            String(c.arguments.message).includes('All tests passed and the room task is finished.'),
-        ),
-        true,
+        stopCalls.some((c) => c.name === 'post_session_message' && JSON.stringify(c.arguments).includes('quiet deploy')),
+        false,
       )
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
@@ -1985,6 +1984,53 @@ describe('Antigravity native hook payload & transcript handling', () => {
       const recordPause = pause('for_the_record', 'ceefb671-0000-4000-8000-0000000000bb')
       assert.equal(isForTheRecordOnlyPause(recordPause), true)
       assert.equal(autoResumeForTheRecordPause(connId, recordPause, { dir: tmpDir, now: t0 + 3000 }).restored, true)
+      assert.equal(readTurnMarker(connId, tmpDir).heldParent, null)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('hands the room task back when the agent says a DevSpec change is for its room message (ceefb671)', async () => {
+    const { appendRequestEvent, setCurrentRequest, UNSTATED } = await import('./requests.mjs')
+    const { recordOwnedEnd, recordOwnedLaunch, recordTurnWake } = await import('./mirror-turn.mjs')
+    const { serveAndResumeMain } = await import('./devspec-serve-request.mjs')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-ceefb671-serve-'))
+    try {
+      const connId = 'ceefb671-0000-4000-8000-000000000011'
+      const msgAlice = 'ceefb671-0000-4000-8000-0000000000a2'
+      const msgBob = 'ceefb671-0000-4000-8000-0000000000b2'
+      const reqAlice = 'ceefb671-0000-4000-8000-0000000000a3'
+      const reqBob = 'ceefb671-0000-4000-8000-0000000000b3'
+      const t0 = Date.now() - 10_000
+      appendRequestEvent(connId, { op: 'open', id: reqAlice, kind: 'command', requested_by: 'alice', message_id: msgAlice }, { dir: tmpDir })
+      appendRequestEvent(connId, { op: 'open', id: reqBob, kind: 'command', requested_by: 'bob', message_id: msgBob }, { dir: tmpDir })
+      setCurrentRequest(connId, reqAlice, { dir: tmpDir })
+      appendRequestEvent(connId, { op: 'launch', key: 'conv-s/task-a', kind: 'shell', notifies: true, request: reqAlice, also: [] }, { dir: tmpDir })
+      appendRequestEvent(connId, { op: 'launch', key: 'conv-s/task-b', kind: 'shell', notifies: true, request: reqBob, also: [] }, { dir: tmpDir })
+      writeTurnMarker(connId, { startedAt: t0, remoteTurn: true, otherWake: true, held: true }, tmpDir)
+      recordOwnedLaunch(connId, { id: 'conv-s/task-a', kind: 'command', label: 'A' }, { dir: tmpDir, now: t0 + 100 })
+      recordOwnedLaunch(connId, { id: 'conv-s/task-b', kind: 'command', label: 'B' }, { dir: tmpDir, now: t0 + 200 })
+      recordTurnWake(
+        connId,
+        { type: 'canonical_system_notices', execute_notice_ids: ['ceefb671-0000-4000-8000-0000000000cc'], ingress: { system_notices: [{ notice_id: 'ceefb671-0000-4000-8000-0000000000cc', audience: 'for_the_record' }] } },
+        tmpDir,
+        t0 + 1000,
+      )
+      setCurrentRequest(connId, UNSTATED, { dir: tmpDir })
+      recordOwnedEnd(connId, 'conv-s/task-a', { dir: tmpDir, now: t0 + 2000 })
+      recordOwnedEnd(connId, 'conv-s/task-b', { dir: tmpDir, now: t0 + 2100 })
+
+      assert.ok(readTurnMarker(connId, tmpDir).heldParent, 'the work finishing alone does not hand it back')
+
+      // A DevSpec write now is refused until the agent says which request it serves;
+      // the refusal offers the room messages to choose from (decision ce71a72b).
+      const { parkedParentWriteAmbiguity } = await import('./mirror-turn.mjs')
+      assert.ok(parkedParentWriteAmbiguity(connId, readTurnMarker(connId, tmpDir), { dir: tmpDir }))
+
+      // Saying it is for a room message is the agent's first move for the room task.
+      const res = serveAndResumeMain(['serve', '--connection-id', connId, '--message-id', msgAlice], { dir: tmpDir })
+      assert.equal(res.ok, true, JSON.stringify(res))
+      assert.equal(res.resumed, true)
       assert.equal(readTurnMarker(connId, tmpDir).heldParent, null)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })

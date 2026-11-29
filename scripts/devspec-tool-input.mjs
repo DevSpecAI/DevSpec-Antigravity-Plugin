@@ -33,6 +33,7 @@ import {
   currentTurnStampNoticeIds,
   isRemotePlumbingToolCall,
   parkedParentWriteAmbiguity,
+  resumeOnRoomTaskMove,
   parseTranscriptPath,
   readTurnMarker,
   reconcileCompletedOwnedWork,
@@ -158,6 +159,23 @@ function readProjectPin(cwd) {
   }
 }
 
+function resumeParkedTaskOnRoomMessage(input, { env, home, now }) {
+  try {
+    const conversationId = resolveHookConversationId(input, env)
+    const connectionId = resolveOwnConnectionId(conversationId, { home })
+    if (!connectionId) return
+    const connDir = path.join(home, '.devspec', 'remote-control', 'connections')
+    resumeOnRoomTaskMove(connectionId, {
+      dir: connDir,
+      conversationId,
+      transcriptPath: parseTranscriptPath(JSON.stringify(input)) || null,
+      now,
+    })
+  } catch {
+    /* the message still goes; the task stays parked as before */
+  }
+}
+
 function checkParkedParentAmbiguity(
   input,
   rawToolName,
@@ -247,6 +265,17 @@ export function prepareDevspecToolInput(
   //    task (`resume`) or explicitly confirms pause follow-up (`serve --unstated`)
   //    — never dropping the parent requester and never mis-stamping check/notice
   //    follow-up writes (decision ce71a72b).
+  // A room message that is not a notice reply, sent while a for-the-record pause
+  // holds the room task, is the agent's first move for that task: hand the task back
+  // before the message goes, so it answers the room task (item ceefb671).
+  if (
+    verb === 'post_session_message' &&
+    toolInput?.system_notice_ids === undefined &&
+    toolInput?.phase !== 'trail' &&
+    toolInput?.phase !== 'needs_input'
+  ) {
+    resumeParkedTaskOnRoomMessage(input, { env, home, now })
+  }
   const parkedDeny = checkParkedParentAmbiguity(
     input,
     rawToolName,
