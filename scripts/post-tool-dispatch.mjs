@@ -5,7 +5,8 @@
  * Routes PostToolUse events by `tool_name` in-process:
  * 1. `mcp_devspec_post_session_message` → marks explicit reply (`explicitReplyMarkerPath`);
  *    any other DevSpec tool whose result carries DevSpec's `tell_person` mark → notes it
- *    on the turn (`recordTellPerson`), so a routine turn still tells the person.
+ *    on the turn (`recordTellPerson`), so a routine turn still tells the person; every
+ *    other tool call sends the turn's new Activity steps (`streamTurnTrailIfChanged`).
  * 2. `invoke_subagent`, `run_command`, `schedule` → records background work launches
  *    against both the open turn (`recordBackgroundLaunch` in `mirror-turn.mjs`) and
  *    the request chain (`<connectionId>.requests.jsonl` via `requests.mjs`).
@@ -133,9 +134,8 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
   }
 
   // 1. Explicit reply marker when the agent calls post_session_message (non-trail),
-  //    or refresh/re-assert .turn on non-plumbing work tools and stream live mid-turn
-  //    progress trail (`phase: 'trail'`) when attached to a session or running a
-  //    sessionless remote automation turn.
+  //    or refresh/re-assert .turn on non-plumbing work tools and stream the turn's new
+  //    Activity steps (`phase: 'trail'`) while attached to a room.
   const now = Date.now()
   // A reply to DevSpec notices is not the turn's reply (notice-reply.mjs): marking it
   // as one would stop a command being worked from getting its own answer at Stop.
@@ -299,21 +299,16 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
       /* ignore */
     }
     if (state) {
+      // The turn's new steps go to Activity as they happen, whatever the agent has posted
+      // to the room so far; a step that cannot be delivered is logged there (item 69b72464).
       try {
-        const trailResult = await streamTurnTrailIfChanged(state, {
+        await streamTurnTrailIfChanged(state, {
           connectionsDir,
           home,
           now,
+          transcriptPath: effectiveTranscriptPathForCheck,
           ...(call ? { call } : {}),
         })
-        if (trailResult && !trailResult.streamed && trailResult.refusal) {
-          process.stderr.write(
-            `[devspec-trail] ${JSON.stringify({
-              reason: trailResult.reason,
-              refusal: trailResult.refusal,
-            })}\n`,
-          )
-        }
       } catch (err) {
         const refusal = extractThrownTrailRefusal(err, [
           state.auth_token,
@@ -321,7 +316,7 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
         ])
         process.stderr.write(
           `[devspec-trail] ${JSON.stringify({
-            reason: 'server_refused',
+            reason: 'stream_error',
             refusal,
           })}\n`,
         )

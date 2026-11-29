@@ -39,19 +39,20 @@ import { McpToolRefusalError } from './mcp-call.mjs'
 import { startLocalTurn } from './local-turn.mjs'
 import {
   clearTurnMarker,
+  deliveredStepCount,
   extractAntigravityTrailFromTranscript,
   handleMirrorTurn,
   isTurnMarkerActive as isMirrorMarkerActive,
   launchedAntigravityBackgroundWork,
   NO_SIGN_OF_LIFE_MS,
   readTurnMarker,
+  readTurnTrailState,
   recordOwnedEnd,
   recordOwnedLaunch,
   recordTurnWake,
   restoreHeldParentIfResumed,
   streamTurnTrailIfChanged,
   trailRefusalPath,
-  trailStatePath,
   writeTurnMarker,
 } from './mirror-turn.mjs'
 import { runPostToolDispatch } from './post-tool-dispatch.mjs'
@@ -473,11 +474,17 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         }),
         { env: {}, home: fx.home, call: mockCall },
       )
-      assert.equal(
-        calls.filter((c) => c.name === 'post_session_message').length,
-        0,
-        'server_notice turn must not stream phase:trail posts (Technical details retired for connected agents)',
+      // The notice's work reaches Activity like any other work in a room (item 69b72464): as
+      // structured steps, never text or the model's thinking (decision 0c496777).
+      const noticeTrail = calls.filter((c) => c.name === 'post_session_message')
+      assert.equal(noticeTrail.length, 1)
+      assert.equal(noticeTrail[0].arguments.phase, 'trail')
+      assert.equal('message' in noticeTrail[0].arguments, false)
+      assert.deepEqual(
+        noticeTrail[0].arguments.trail_events.map((e) => e.kind),
+        ['tool', 'subagent'],
       )
+      assert.equal(JSON.stringify(noticeTrail[0].arguments).includes('Checking failing requirement'), false)
 
       // 3. Stop holds turn open while owned subagent is running, preserving workSubject + advancing progress_marker
       const markerBeforeHold = readTurnMarker(CONN_ID, fx.connDir)
@@ -639,7 +646,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         },
       })
       assert.equal(trailRes.streamed, false)
-      assert.equal(trailRes.reason, 'not_attached')
+      assert.equal(trailRes.reason, 'not_in_room')
     } finally {
       sessionless.cleanup()
     }
@@ -792,9 +799,11 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       }),
     ].join('\n')
 
-    const { events, markdown } = extractAntigravityTrailFromTranscript(transcript, {
+    const extracted = extractAntigravityTrailFromTranscript(transcript, {
       sinceMs: Date.parse('2026-11-28T18:00:00.000Z'),
     })
+    const { events } = extracted
+    assert.equal('markdown' in extracted, false, 'no text copy of the Activity list is built')
 
     const toolEvents = events.filter((e) => e.kind === 'tool')
     assert.deepEqual(
@@ -826,10 +835,9 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         summary: 'Delegated subagent work',
       },
     ])
-    assert.match(markdown, /`invoke_subagent` — `Codebase Auditor`/)
-    assert.match(markdown, /`read` — `\/repo\/a\.ts:10-40`/)
-    assert.match(markdown, /`edit` — `\/repo\/a\.ts`/)
-    assert.match(markdown, /`write` — `\/repo\/b\.ts`/)
+    assert.equal(subEvent.name, 'invoke_subagent')
+    assert.equal(JSON.stringify(events).includes('private details'), false, 'summarized commands keep their operands out of every event')
+    assert.equal(JSON.stringify(events).includes('Inspecting files and delegating verification.'), false)
 
     // Single-subagent launchedAntigravityBackgroundWork also preserves Role as label
     const bg = launchedAntigravityBackgroundWork(
@@ -840,11 +848,10 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
     assert.deepEqual(bg, { id: 'conv-sub-99', kind: 'subagent', label: 'Codebase Auditor' })
   })
 
-  it('skips phase:trail streaming on automation turns and omits raw work_trail on room command activity updates (decision 0c496777)', async () => {
+  it('streams structured steps on automation and room command turns in a room, never raw work_trail or model thinking (decision 0c496777, item 69b72464)', async () => {
     const fx = makeEnvFixture({ sessionId: SESS_ID })
     try {
       const t0 = Date.now()
-      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'automation_run', id: RUN_ID } }, fx.connDir)
       fs.writeFileSync(
         fx.transcriptPath,
         JSON.stringify({
@@ -855,34 +862,31 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
           tool_calls: [{ name: 'default_api:read_file', args: { Path: '/repo/a.ts' } }],
         }) + '\n',
       )
-      const autoRes = await streamTurnTrailIfChanged(fx.state, {
-        connectionsDir: fx.connDir,
-        home: fx.home,
-        call: async () => {
-          throw new Error('automation_run must not post phase:trail')
-        },
-      })
-      assert.equal(autoRes.streamed, false)
-      assert.equal(autoRes.reason, 'automation_turn')
-
-      // Ordinary room command streams structured trail_events for Activity without raw work_trail or model thinking
-      writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject: { kind: 'command', id: CMD_MSG_ID } }, fx.connDir)
-      const posted = []
-      const cmdRes = await streamTurnTrailIfChanged(fx.state, {
-        connectionsDir: fx.connDir,
-        home: fx.home,
-        call: async (req) => {
-          posted.push(req)
-          return { ok: true }
-        },
-      })
-      assert.equal(cmdRes.streamed, true)
-      assert.equal(posted.length, 1)
-      assert.equal(posted[0].arguments.phase, 'trail')
-      assert.equal(posted[0].arguments.work_trail, undefined, 'must not send raw work_trail')
-      assert.equal(JSON.stringify(posted[0]).includes('SYNTHETIC_AGY_THINKING_MARKER'), false, 'must never transmit model thinking')
-      assert.equal(posted[0].arguments.trail_events.some((e) => e.kind === 'thinking'), false)
-      assert.ok(Array.isArray(posted[0].arguments.trail_events) && posted[0].arguments.trail_events.length > 0)
+      for (const workSubject of [
+        { kind: 'automation_run', id: RUN_ID },
+        { kind: 'command', id: CMD_MSG_ID },
+      ]) {
+        clearTurnMarker(CONN_ID, fx.connDir)
+        writeTurnMarker(CONN_ID, { startedAt: t0, remoteTurn: true, workSubject }, fx.connDir)
+        const posted = []
+        const res = await streamTurnTrailIfChanged(fx.state, {
+          connectionsDir: fx.connDir,
+          home: fx.home,
+          call: async (req) => {
+            posted.push(req)
+            return { ok: true }
+          },
+        })
+        assert.equal(res.streamed, true, workSubject.kind)
+        assert.equal(posted.length, 1)
+        assert.equal(posted[0].arguments.phase, 'trail')
+        assert.equal(posted[0].arguments.session_id, SESS_ID)
+        assert.equal(posted[0].arguments.work_trail, undefined, 'must not send raw work_trail')
+        assert.equal('message' in posted[0].arguments, false, 'must not send a text copy of the Activity list')
+        assert.equal(JSON.stringify(posted[0]).includes('SYNTHETIC_AGY_THINKING_MARKER'), false, 'must never transmit model thinking')
+        assert.equal(posted[0].arguments.trail_events.some((e) => e.kind === 'thinking'), false)
+        assert.deepEqual(posted[0].arguments.trail_events.map((e) => [e.kind, e.args]), [['tool', '/repo/a.ts']])
+      }
     } finally {
       fx.cleanup()
     }
@@ -943,6 +947,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
         connectionsDir: fx.connDir,
         home: fx.home,
         now: t0 + 200,
+        log: () => {},
         call: async (req) => {
           assert.equal(req.timeoutMs, TURN_ACTIVITY_REQUEST_TIMEOUT_MS)
           return { isError: true, structuredContent: errRefusal }
@@ -951,7 +956,8 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.equal(envRes.streamed, false)
       assert.equal(envRes.reason, 'server_refused')
       assert.deepEqual(envRes.refusal, errRefusal)
-      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'refused trail must not be recorded as sent')
+      assert.equal(deliveredStepCount(readTurnTrailState(CONN_ID, fx.connDir)), 0, 'refused trail must not be recorded as sent')
+      assert.equal(readTurnTrailState(CONN_ID, fx.connDir).pending.length, 1, 'the refused step stays pending')
       const refusalAfterErr = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
       assert.deepEqual(refusalAfterErr.refusal, errRefusal)
 
@@ -967,13 +973,14 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       const skipRes = await streamTurnTrailIfChanged(fx.state, {
         connectionsDir: fx.connDir,
         home: fx.home,
-        now: t0 + 300,
+        now: t0 + 5_000,
+        log: () => {},
         call: async () => skippedPayload,
       })
       assert.equal(skipRes.streamed, false)
       assert.equal(skipRes.reason, 'delivery_skipped')
       assert.deepEqual(skipRes.refusal, skippedPayload)
-      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'skipped delivery must not be recorded as sent')
+      assert.equal(deliveredStepCount(readTurnTrailState(CONN_ID, fx.connDir)), 0, 'skipped delivery must not be recorded as sent')
       const refusalAfterSkip = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
       assert.deepEqual(refusalAfterSkip.refusal, skippedPayload)
 
@@ -1016,7 +1023,7 @@ describe('full turn lifecycle with work_subject, progress_marker, and live trail
       assert.ok(stderrText.includes('cccccccc-dddd-4eee-8fff-111111111111'), 'stderr must surface attempt_id')
       assert.ok(stderrText.includes('attempt_mismatch'), 'stderr must surface refusal reason')
       assert.ok(stderrText.includes('"retryable":false'), 'stderr must surface retryable flag')
-      assert.equal(fs.existsSync(trailStatePath(CONN_ID, fx.connDir)), false, 'thrown refusal must not be recorded as sent')
+      assert.equal(deliveredStepCount(readTurnTrailState(CONN_ID, fx.connDir)), 0, 'thrown refusal must not be recorded as sent')
       const refusalAfterThrow = JSON.parse(fs.readFileSync(trailRefusalPath(CONN_ID, fx.connDir), 'utf8'))
       assert.deepEqual(refusalAfterThrow.refusal, thrownDetails)
     } finally {

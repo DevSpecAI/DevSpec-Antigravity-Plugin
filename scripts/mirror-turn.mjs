@@ -15,6 +15,7 @@
  * ADR b98a39a9 — no dual writers.
  */
 
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -91,6 +92,7 @@ import {
   tellPersonArguments,
 } from './tell-person.mjs'
 import { isEntryPoint } from './entry-point.mjs'
+import { fullTranscriptPathFor, loadFullStepsFromEnd, readTurnRegion } from './transcript-region.mjs'
 
 const MODES = new Set(['user_prompt', 'stop', 'background_launch', 'subagent_stop'])
 const mode = MODES.has(process.argv[2]) ? process.argv[2] : 'stop'
@@ -126,13 +128,6 @@ function clampTrailField(text) {
   const value = String(text ?? '')
   return value.length > TRAIL_FIELD_MAX_CHARS ? `${value.slice(0, TRAIL_FIELD_MAX_CHARS - 1)}…` : value
 }
-
-/**
- * Each tool call is one line of the trail's markdown list, with a short excerpt of
- * its arguments so the line can be scanned; the call's full arguments travel in its
- * trail event. A longer excerpt ends with a visible ellipsis.
- */
-const TRAIL_LINE_ARGS_CHARS = 140
 
 // Turn marker — the connected agent is the SOLE authority for the "working" state.
 // PreInvocation / UserPromptSubmit (turn start) writes it; Stop (turn end) clears it.
@@ -2790,19 +2785,6 @@ function unquoteTranscriptString(val) {
   return trimmed
 }
 
-export function summarizeThinkingText(text, maxLen = 140) {
-  if (typeof text !== 'string') return ''
-  const firstParagraph = text
-    .trim()
-    .split(/\r?\n\r?\n/)[0]
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!firstParagraph) return ''
-  return firstParagraph.length > maxLen
-    ? `${firstParagraph.slice(0, maxLen - 1).trimEnd()}…`
-    : firstParagraph
-}
-
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const SNAKE_TOOL_NAME_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/i
 const GIT_BRANCH_TITLE_RE = /^[a-z0-9._-]+\/[a-z0-9._/-]*…?$/i
@@ -3179,40 +3161,48 @@ function extractRecordIdAndTitleFromToolOutput(rawContent) {
   }
 }
 
+/**
+ * The whole steps for the truncated `neededStepIndices`: from `fullTranscriptText` when a
+ * caller has it, else from `transcript_full.jsonl` beside `transcriptPath`, read back from
+ * its end only as far as the oldest of them (transcript-region.mjs), so no earlier turn is
+ * read.
+ */
 function loadFullTranscriptTruncatedSteps(transcriptPath, fullTranscriptText, neededStepIndices) {
   const byIndex = new Map()
   if (!neededStepIndices || neededStepIndices.size === 0) return byIndex
-  let rawFull = typeof fullTranscriptText === 'string' ? fullTranscriptText : null
-  if (!rawFull && typeof transcriptPath === 'string' && /transcript\.jsonl$/.test(transcriptPath)) {
-    const fullPath = transcriptPath.replace(/transcript\.jsonl$/, 'transcript_full.jsonl')
-    if (fs.existsSync(fullPath)) {
+  if (typeof fullTranscriptText === 'string') {
+    for (const rawLine of fullTranscriptText.split(/\r?\n/)) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
       try {
-        rawFull = fs.readFileSync(fullPath, 'utf8')
+        const step = JSON.parse(trimmed)
+        if (step && neededStepIndices.has(step.step_index)) {
+          byIndex.set(step.step_index, step)
+        }
       } catch {
-        rawFull = null
+        /* ignore */
       }
     }
+    return byIndex
   }
-  if (!rawFull) return byIndex
-  for (const rawLine of rawFull.split(/\r?\n/)) {
-    const trimmed = rawLine.trim()
-    if (!trimmed) continue
-    try {
-      const step = JSON.parse(trimmed)
-      if (step && neededStepIndices.has(step.step_index)) {
-        byIndex.set(step.step_index, step)
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  return byIndex
+  return loadFullStepsFromEnd(fullTranscriptPathFor(transcriptPath), neededStepIndices)
 }
 
 /**
- * Extract structured trail events and cumulative Markdown from an Antigravity
- * `transcript.jsonl` raw string for the active turn (Pi-style `work_trail` and
- * `@devspec/core/messages/trail-events` schema without command obfuscation).
+ * Extract a turn's structured trail events from an Antigravity `transcript.jsonl` raw
+ * string, or from the turn's part of it (`@devspec/core/messages/trail-events` schema,
+ * without command obfuscation). DevSpec builds Activity only from these events, so no
+ * text copy of the list is built or sent.
+ *
+ * Every step of the turn is read, whatever the agent posts to the room on the way: a post
+ * is speech, not a step, so it is left out of the list but does not end it (item
+ * 69b72464). `keys` gives each event a key that stays the same however much of the
+ * transcript is read (`<step_index>:<call index>`, or the line's byte offset from
+ * `baseOffset` when a step has no index), so a caller can keep each step's seq stable
+ * across reads. `titles` seeds the record titles learned from earlier reads, and the
+ * titles known after this one come back the same way. Steps from `withholdFromMs` on are
+ * left out like an excluded range, and `withheld` counts the steps among them that would
+ * have been listed.
  */
 export function extractAntigravityTrailFromTranscript(
   rawText,
@@ -3220,9 +3210,11 @@ export function extractAntigravityTrailFromTranscript(
     sinceIso = null,
     sinceMs = null,
     excludedRanges = [],
-    stopAtReply = true,
     transcriptPath = null,
     fullTranscriptText = null,
+    titles = null,
+    baseOffset = 0,
+    withholdFromMs = null,
   } = {},
 ) {
   const cutoffMs =
@@ -3231,18 +3223,32 @@ export function extractAntigravityTrailFromTranscript(
       : sinceIso
         ? Date.parse(sinceIso)
         : null
+  const withholdMs =
+    typeof withholdFromMs === 'number' && Number.isFinite(withholdFromMs) ? withholdFromMs : null
 
   const events = []
-  const bullets = []
-  const domainBulletMeta = new Map()
-  const titleById = new Map()
+  const keys = []
+  const titleById = new Map(
+    titles && typeof titles === 'object'
+      ? Object.entries(titles).filter(([id, title]) => id && typeof title === 'string' && title)
+      : [],
+  )
   let pendingCreatedDomainEvent = null
   let seq = 0
-  let replyPosted = false
+  let withheld = 0
 
   const parsedSteps = []
   const truncatedStepIndices = new Set()
-  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+  const text = String(rawText || '')
+  let cursor = 0
+  let byteCursor = baseOffset
+  while (cursor <= text.length) {
+    const newline = text.indexOf('\n', cursor)
+    const lineEnd = newline === -1 ? text.length : newline
+    const rawLine = text.slice(cursor, lineEnd)
+    const lineOffset = byteCursor
+    byteCursor += Buffer.byteLength(rawLine, 'utf8') + (newline === -1 ? 0 : 1)
+    cursor = newline === -1 ? text.length + 1 : newline + 1
     const trimmed = rawLine.trim()
     if (!trimmed) continue
     let step
@@ -3251,7 +3257,7 @@ export function extractAntigravityTrailFromTranscript(
     } catch {
       continue
     }
-    if (!step) continue
+    if (!step || typeof step !== 'object') continue
     if (
       step.type === 'PLANNER_RESPONSE' &&
       Array.isArray(step.truncated_fields) &&
@@ -3260,7 +3266,7 @@ export function extractAntigravityTrailFromTranscript(
     ) {
       truncatedStepIndices.add(step.step_index)
     }
-    parsedSteps.push(step)
+    parsedSteps.push({ step, lineOffset })
   }
 
   const fullStepsByIndex = loadFullTranscriptTruncatedSteps(
@@ -3269,14 +3275,35 @@ export function extractAntigravityTrailFromTranscript(
     truncatedStepIndices,
   )
 
-  for (let rawStep of parsedSteps) {
+  for (const { step: rawStep, lineOffset } of parsedSteps) {
     const step =
       rawStep.type === 'PLANNER_RESPONSE' && fullStepsByIndex.has(rawStep.step_index)
         ? fullStepsByIndex.get(rawStep.step_index)
         : rawStep
+    const stepKey =
+      typeof step.step_index === 'number' || typeof step.step_index === 'string'
+        ? String(step.step_index)
+        : `@${lineOffset}`
 
     const stepMsForFilter = step.created_at ? Date.parse(step.created_at) : NaN
     if (isTimestampInExcludedRanges(stepMsForFilter, excludedRanges)) {
+      continue
+    }
+    if (withholdMs !== null && Number.isFinite(stepMsForFilter) && stepMsForFilter >= withholdMs) {
+      if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+        withheld += step.tool_calls.filter((tc) => {
+          const name = tc?.name || tc?.tool_name || tc?.function?.name || 'tool'
+          let args = tc?.arguments ?? tc?.args ?? tc?.input ?? tc?.function?.arguments ?? {}
+          if (typeof args === 'string') {
+            try {
+              args = JSON.parse(args)
+            } catch {
+              args = {}
+            }
+          }
+          return !isRemotePlumbingToolCall(name, args)
+        }).length
+      }
       continue
     }
 
@@ -3309,6 +3336,7 @@ export function extractAntigravityTrailFromTranscript(
       }
       return { toolName, args }
     })
+    const callKeys = new Map(parsedToolCalls.map((tc, idx) => [tc, `${stepKey}:${idx}`]))
 
     for (const { toolName, args } of parsedToolCalls) {
       const info = classifyDevspecDomainTool(toolName, args, { titleById })
@@ -3327,11 +3355,8 @@ export function extractAntigravityTrailFromTranscript(
         ? new Date(Date.parse(step.created_at)).toISOString()
         : undefined
 
-    if (stopAtReply && parsedToolCalls.some((tc) => isSessionReplyToolCall(tc.toolName, tc.args))) {
-      replyPosted = true
-      break
-    }
-
+    // A post to the room is speech, not a step: it is left out below like other plumbing,
+    // and the steps after it are still this turn's (item 69b72464).
     const visibleToolCalls = parsedToolCalls.filter(
       (tc) => !isRemotePlumbingToolCall(tc.toolName, tc.args),
     )
@@ -3346,7 +3371,9 @@ export function extractAntigravityTrailFromTranscript(
     // Technical details / raw model thinking is retired for connected coding agents
     // (decision 0c496777, item 2145bd84): never extract or transmit `step.thinking`.
 
-    for (const { toolName, args } of visibleToolCalls) {
+    for (const toolCall of visibleToolCalls) {
+      const { toolName, args } = toolCall
+      const eventKey = callKeys.get(toolCall)
       if (toolName === 'invoke_subagent' || toolName === 'default_api:invoke_subagent') {
         let subagentsList = args?.Subagents
         if (typeof subagentsList === 'string') {
@@ -3401,8 +3428,7 @@ export function extractAntigravityTrailFromTranscript(
             ...(occurredAt ? { occurredAt } : {}),
             step_index: step.step_index ?? null,
           })
-          const rolesLabel = children.map((c) => c.agent).join(', ')
-          bullets.push(`✓ \`invoke_subagent\` — \`${rolesLabel}\` → ${summary}`)
+          keys.push(eventKey)
           continue
         }
       }
@@ -3432,10 +3458,7 @@ export function extractAntigravityTrailFromTranscript(
           step_index: step.step_index ?? null,
         }
         events.push(domainEvent)
-        const bulletIdx = bullets.length
-        const argBit = domainEvent.title ? ` — \`${domainEvent.title}\`` : ''
-        bullets.push(`✓ \`${domainInfo.verb}\`${argBit} → ${action}`)
-        domainBulletMeta.set(domainEvent, { bulletIdx, verb: domainInfo.verb, action })
+        keys.push(eventKey)
         if (
           domainInfo.verb === 'create_task' ||
           domainInfo.verb === 'record_memory' ||
@@ -3461,10 +3484,7 @@ export function extractAntigravityTrailFromTranscript(
         ...(occurredAt ? { occurredAt } : {}),
         step_index: step.step_index ?? null,
       })
-      const oneLine = argsText ? argsText.replace(/\s+/g, ' ') : ''
-      const excerpt = oneLine.length > TRAIL_LINE_ARGS_CHARS ? `${oneLine.slice(0, TRAIL_LINE_ARGS_CHARS - 1)}…` : oneLine
-      const shortArgs = excerpt ? ` — \`${excerpt}\`` : ''
-      bullets.push(`✓ \`${canonicalName}\`${shortArgs} → ${action}`)
+      keys.push(eventKey)
     }
   }
 
@@ -3509,17 +3529,22 @@ export function extractAntigravityTrailFromTranscript(
     if (!ev.title && ev.id && titleById.has(ev.id)) {
       ev.title = titleById.get(ev.id)
     }
-    const meta = domainBulletMeta.get(ev)
-    if (meta && ev.title) {
-      bullets[meta.bulletIdx] = `✓ \`${meta.verb}\` — \`${ev.title}\` → ${meta.action}`
-    }
   }
 
-  const markdown = bullets.join('\n')
-  const signature = JSON.stringify(
+  return {
+    events,
+    keys,
+    signature: trailSignature(events),
+    titles: Object.fromEntries(titleById),
+    withheld,
+  }
+}
+
+/** What a trail update is compared by, so an unchanged trail is not posted twice. */
+function trailSignature(events) {
+  return JSON.stringify(
     events.map((e) => [e.seq, e.kind, e.name || e.text || e.role, e.args || e.title || e.action]),
   )
-  return { events, markdown, signature, replyPosted }
 }
 
 function asPlainRecord(value) {
@@ -3625,11 +3650,130 @@ function recordTrailRefusalState(connectionId, connectionsDir, { startedAt, now,
 }
 
 /**
- * Stream a throttled mid-turn `phase: 'trail'` update from `PostToolUse` while
- * `.turn` is active and before `.explicit-reply` is set.
+ * The fewest milliseconds between two live Activity updates sent from one connection's
+ * tool calls. A burst of quick tool calls (a run of file reads) becomes one update rather
+ * than one request each. Nothing waits on it for long and nothing is lost to it: a step it
+ * holds back stays pending and goes with the next update, the update sent just before a
+ * reply, or Stop's (`flush`, which it never holds back). 1.5 s is the interval the live
+ * stream has used since it was added.
+ */
+export const TRAIL_UPDATE_MIN_INTERVAL_MS = 1_500
+
+/** Version of the per-turn record kept in `<connection>.trail-state.json`. */
+const TRAIL_STATE_VERSION = 2
+
+/** Reasons a turn's steps could not reach DevSpec; each is logged, never dropped silently. */
+const UNDELIVERED_REASONS = new Set([
+  'no_transcript',
+  'transcript_read_error',
+  'no_auth_token',
+  'server_refused',
+  'delivery_skipped',
+  'flush_error',
+])
+
+/** Record titles learned from a conversation's transcript, kept across its turns. */
+export function trailTitlesPath(connectionId, dir = CONNECTIONS_DIR) {
+  return path.join(dir, `${connectionId}.trail-titles.json`)
+}
+
+/**
+ * This turn's Activity record (`<connection>.trail-state.json`), or null when the record
+ * belongs to another turn or predates this format. It holds where the turn starts in the
+ * transcript and what was last read there, the seq each step was given, a fingerprint of
+ * every step DevSpec acknowledged, and the steps still to send.
+ */
+export function readTurnTrailState(connectionId, dir = CONNECTIONS_DIR, startedAt = null) {
+  if (!connectionId) return null
+  try {
+    const raw = JSON.parse(fs.readFileSync(trailStatePath(connectionId, dir), 'utf8'))
+    if (!raw || raw.version !== TRAIL_STATE_VERSION) return null
+    if (startedAt !== null && raw.startedAt !== startedAt) return null
+    return raw
+  } catch {
+    return null
+  }
+}
+
+/** How many of this turn's steps DevSpec has acknowledged. */
+export function deliveredStepCount(trailState) {
+  return trailState?.sent && typeof trailState.sent === 'object' ? Object.keys(trailState.sent).length : 0
+}
+
+function writeTurnTrailState(connectionId, dir, value) {
+  try {
+    writePrivateJson(trailStatePath(connectionId, dir), value)
+  } catch {
+    /* non-fatal: the next update reads the turn again and resends what is not recorded */
+  }
+}
+
+function readTrailTitles(connectionId, dir, transcriptPath) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(trailTitlesPath(connectionId, dir), 'utf8'))
+    return raw?.transcriptPath === transcriptPath && raw.titles && typeof raw.titles === 'object'
+      ? raw.titles
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeTrailTitles(connectionId, dir, transcriptPath, before, after) {
+  const changed = Object.entries(after).some(([id, title]) => before[id] !== title)
+  if (!changed) return
+  try {
+    writePrivateJson(trailTitlesPath(connectionId, dir), { transcriptPath, titles: after })
+  } catch {
+    /* non-fatal: titles are learned again from the transcript */
+  }
+}
+
+/** A step's content as DevSpec last acknowledged it, compared to tell a changed step. */
+function trailEventFingerprint(event) {
+  return createHash('sha1').update(JSON.stringify(event)).digest('base64url')
+}
+
+/**
+ * Where a check or notice pause inside a command began, while that pause is running
+ * (`heldParent` parked, no command or prompt of its own), else null. Its steps are the
+ * check's or notice's own work, never the person's command (decision a2d9f38f), and the
+ * only turn DevSpec has open for them is that command's, so they are withheld and logged
+ * rather than sent there. Once the pause ends the same window joins `excludedRanges`,
+ * which is recorded only from `pauseStartedAt`, so this uses nothing else.
+ */
+function runningPauseStartMs(marker) {
+  if (!marker?.heldParent || marker.otherWake) return null
+  return typeof marker.pauseStartedAt === 'number' && Number.isFinite(marker.pauseStartedAt)
+    ? marker.pauseStartedAt
+    : null
+}
+
+/**
+ * Send the turn's new and changed Activity steps to DevSpec as one live `phase: 'trail'`
+ * update (item 69b72464). Called from PostToolUse on every tool call, and with `flush`
+ * just before a reply goes out and at Stop.
  *
- * Matches Pi's live work-trail UX without background-poller race conditions or
- * orphaned `"No response"` bubbles.
+ * - **Every step, once, as it happens.** Every step since the turn began is read, whatever
+ *   the agent has posted to the room: a progress message does not end the stream. Each
+ *   update carries only the steps DevSpec has not acknowledged, or whose content changed
+ *   since (a record title learned later), each under the seq it was first given, so
+ *   DevSpec's merge by seq keeps every earlier step.
+ * - **Only this turn, only when it changed.** The transcript is read from where this turn
+ *   starts (transcript-region.mjs), and not at all when it has not changed since the last
+ *   read; a truncated step is looked up in the full transcript only as far back as itself.
+ * - **In a room, for any work.** Commands, terminal prompts, checks, notices, automations
+ *   and background continuations all send their steps while the agent is in a room
+ *   (DevSpec files each on the turn it has open for that work). Outside a room nothing is
+ *   sent. Steps of a check or notice pause inside a command are withheld (see
+ *   `runningPauseStartMs`).
+ * - **Nothing dropped silently.** A step that cannot be delivered stays pending for the
+ *   next update, and the reason is logged as one `[devspec-trail]` line (once per reason
+ *   per turn on the live stream; the flush before a reply and at Stop log every time).
+ *
+ * The update carries only the structured `trail_events` Activity is built from: no
+ * `message`, so no text copy of the list. `transcriptPath` names the transcript when the
+ * hook knows it better than the connection state.
  */
 export async function streamTurnTrailIfChanged(
   state,
@@ -3637,103 +3781,172 @@ export async function streamTurnTrailIfChanged(
     connectionsDir = CONNECTIONS_DIR,
     call = mcpToolsCall,
     now = Date.now(),
-    minIntervalMs = 1500,
+    minIntervalMs = TRAIL_UPDATE_MIN_INTERVAL_MS,
     home = os.homedir(),
+    flush = false,
+    transcriptPath = null,
+    timeoutMs = TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+    log = (line) => process.stderr.write(line),
   } = {},
 ) {
   if (!state?.connection_id) {
     return { streamed: false, reason: 'not_attached' }
   }
   const connectionId = state.connection_id
-  if (fs.existsSync(explicitReplyMarkerPath(connectionId, connectionsDir))) {
-    return { streamed: false, reason: 'explicit_reply_already_sent' }
+  // Activity belongs to a room: outside one there is nowhere for steps to go.
+  if (!state.session_id) {
+    return { streamed: false, reason: 'not_in_room' }
   }
   const marker = readTurnMarker(connectionId, connectionsDir)
   if (!marker || marker.held) {
     return { streamed: false, reason: 'no_active_turn' }
   }
-  if (!state.session_id && !marker.remoteTurn) {
-    return { streamed: false, reason: 'not_attached' }
+  const prev = readTurnTrailState(connectionId, connectionsDir, marker.startedAt)
+  // A clock set back (now before the last attempt) never holds updates back.
+  const sinceLastAttempt = typeof prev?.lastAttemptAt === 'number' ? now - prev.lastAttemptAt : null
+  if (!flush && sinceLastAttempt !== null && sinceLastAttempt >= 0 && sinceLastAttempt < minIntervalMs) {
+    return { streamed: false, reason: 'throttled' }
   }
-  // A turn woken only by DevSpec notices, check jobs, or automations streams no
-  // phase:'trail' posts (Technical details is retired for connected agents, decision 0c496777).
-  if (currentTurnNoticeIds(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
-    return { streamed: false, reason: 'notice_turn' }
+
+  let record = prev
+    ? { ...prev }
+    : {
+        version: TRAIL_STATE_VERSION,
+        startedAt: marker.startedAt,
+        seqs: {},
+        nextSeq: 1,
+        sent: {},
+        pending: [],
+        eventCount: 0,
+        logged: {},
+      }
+  const save = () => writeTurnTrailState(connectionId, connectionsDir, record)
+  // On the live stream each distinct reason (with its refusal) is logged once per turn, so
+  // a refusal repeated on every tool call is one line; a flush leaves logging to
+  // flushTurnTrailBeforeReply, which logs whatever it could not deliver every time.
+  const report = (reason, detail = {}) => {
+    if (flush) return
+    const logged = record.logged && typeof record.logged === 'object' ? record.logged : {}
+    const key = createHash('sha1')
+      .update(JSON.stringify([reason, detail.refusal ?? null]))
+      .digest('base64url')
+    if (logged[key]) return
+    record = { ...record, logged: { ...logged, [key]: now } }
+    try {
+      log(`[devspec-trail] ${JSON.stringify({ reason, ...detail })}\n`)
+    } catch {
+      /* a diagnostic never holds up the turn */
+    }
   }
-  if (isCurrentTurnCheckJobOnly(connectionId, { dir: connectionsDir, connectionState: state, marker })) {
-    return { streamed: false, reason: 'check_job_turn' }
+  const undeliverable = (reason, detail = {}) => {
+    const undelivered = Array.isArray(record.pending) ? record.pending.length : 0
+    report(reason, { undelivered, ...detail })
+    save()
+    return { streamed: false, reason, undelivered, ...detail }
   }
-  const turnSubject = workSubjectFromMarker(marker, { localTurn: state.local_turn })
-  if (turnSubject?.kind === 'automation_run') {
-    return { streamed: false, reason: 'automation_turn' }
+
+  const tPath =
+    normalizeTranscriptPath(transcriptPath) ||
+    normalizeTranscriptPath(state.transcript_path) ||
+    inferAntigravityTranscriptPath(state.local_id)
+  let stat = null
+  try {
+    stat = tPath ? fs.statSync(tPath) : null
+  } catch {
+    stat = null
   }
+  if (!stat?.isFile()) return undeliverable('no_transcript')
+  if (record.transcriptPath !== tPath) {
+    // A different transcript for the same turn: find the turn in it afresh. The seqs and
+    // acknowledgements stay, since DevSpec's copy of the turn is the same.
+    record = { ...record, transcriptPath: tPath, region: null, parsed: null }
+  }
+
+  const pauseFromMs = runningPauseStartMs(marker)
+  const exclusions = JSON.stringify([marker.excludedRanges ?? [], pauseFromMs])
+  const unchanged =
+    record.parsed?.size === stat.size &&
+    record.parsed?.mtimeMs === stat.mtimeMs &&
+    record.parsed?.exclusions === exclusions
+  if (!unchanged) {
+    let region
+    try {
+      region = readTurnRegion(tPath, marker.startedAt, { cached: record.region })
+    } catch {
+      return undeliverable('transcript_read_error')
+    }
+    const knownTitles = readTrailTitles(connectionId, connectionsDir, tPath)
+    const extracted = extractAntigravityTrailFromTranscript(region.text, {
+      sinceMs: marker.startedAt,
+      excludedRanges: marker.excludedRanges ?? [],
+      transcriptPath: tPath,
+      titles: knownTitles,
+      baseOffset: region.start,
+      withholdFromMs: pauseFromMs,
+    })
+    writeTrailTitles(connectionId, connectionsDir, tPath, knownTitles, extracted.titles)
+
+    // Each step keeps the seq it was first given, so a step DevSpec already has is
+    // replaced in place and one that left the list (an excluded pause) keeps its number.
+    const seqs = { ...(record.seqs || {}) }
+    let nextSeq = Number.isInteger(record.nextSeq) && record.nextSeq > 0 ? record.nextSeq : 1
+    const usedKeys = new Set()
+    const events = extracted.events.map((event, index) => {
+      let key = extracted.keys[index] ?? `#${index}`
+      for (let n = 2; usedKeys.has(key); n++) key = `${extracted.keys[index]}#${n}`
+      usedKeys.add(key)
+      if (!Number.isInteger(seqs[key])) seqs[key] = nextSeq++
+      return { ...event, seq: seqs[key] }
+    })
+    const sent = record.sent && typeof record.sent === 'object' ? record.sent : {}
+    record = {
+      ...record,
+      region: { start: region.start, head: region.head },
+      parsed: { size: region.size, mtimeMs: region.mtimeMs, exclusions },
+      seqs,
+      nextSeq,
+      eventCount: events.length,
+      pending: events.filter((event) => sent[event.seq] !== trailEventFingerprint(event)),
+    }
+    const withheldBefore = Number.isInteger(record.withheld) ? record.withheld : 0
+    if (extracted.withheld > withheldBefore) {
+      try {
+        log(
+          `[devspec-trail] ${JSON.stringify({
+            reason: 'pause_steps_withheld',
+            withheld: extracted.withheld,
+            pause_started_at: new Date(pauseFromMs).toISOString(),
+            why: "a check or notice pause inside a command: its steps are not the command's work, and the command's is the only turn DevSpec has open",
+          })}\n`,
+        )
+      } catch {
+        /* a diagnostic never holds up the turn */
+      }
+    }
+    record.withheld = pauseFromMs === null ? 0 : Math.max(withheldBefore, extracted.withheld)
+  }
+
+  const pending = Array.isArray(record.pending) ? record.pending : []
+  if (pending.length === 0) {
+    save()
+    return { streamed: false, reason: 'unchanged' }
+  }
+
+  const credential = connectionCredential(state)
+  if (!credential) return undeliverable('no_auth_token')
+  const { token, mcpUrl } = credential
+
   const isLocalMirroredTurn = Boolean(
     !marker.remoteTurn &&
       (marker.localPromptMirrored || marker.localTurn || state.local_turn),
   )
-  if (marker.backgroundContinuation && !isLocalMirroredTurn) {
-    const reqState = readRequestState(connectionId, { dir: connectionsDir })
-    const hasOpenCommand = [...reqState.open.values()].some((r) => r.kind === 'command')
-    if (!hasOpenCommand) {
-      return { streamed: false, reason: 'background_continuation_turn' }
-    }
-  }
-  const tPath =
-    normalizeTranscriptPath(state.transcript_path) ||
-    inferAntigravityTranscriptPath(state.local_id)
-  if (!tPath || !fs.existsSync(tPath)) {
-    return { streamed: false, reason: 'no_transcript' }
-  }
-
-  let rawTranscript = ''
-  try {
-    rawTranscript = fs.readFileSync(tPath, 'utf8')
-  } catch {
-    return { streamed: false, reason: 'transcript_read_error' }
-  }
-
-  const trail = extractAntigravityTrailFromTranscript(rawTranscript, {
-    sinceMs: marker.startedAt,
-    excludedRanges: marker.excludedRanges ?? [],
-    stopAtReply: true,
-    transcriptPath: tPath,
-  })
-  if (trail.replyPosted) {
-    return { streamed: false, reason: 'reply_posted_in_transcript' }
-  }
-  const trailMessage = String(trail.markdown || '').trim()
-  if (!trailMessage || trail.events.length === 0) {
-    return { streamed: false, reason: 'empty_trail' }
-  }
-
-  const stateFile = trailStatePath(connectionId, connectionsDir)
-  let prev = null
-  try {
-    prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-  } catch {
-    prev = null
-  }
-  if (prev && prev.startedAt === marker.startedAt) {
-    if (prev.signature === trail.signature) {
-      return { streamed: false, reason: 'unchanged' }
-    }
-    if (typeof prev.lastSentAt === 'number' && now - prev.lastSentAt < minIntervalMs) {
-      return { streamed: false, reason: 'throttled' }
-    }
-  }
-
-  const credential = connectionCredential(state)
-  if (!credential) return { streamed: false, reason: 'no_auth_token' }
-  const { token, mcpUrl } = credential
-
   const telemetry = readConnectionTelemetry(connectionId, { home })
   const postArgs = {
     connection_id: connectionId,
-    ...(state.session_id ? { session_id: state.session_id } : {}),
+    session_id: state.session_id,
     agent_name: AGENT_NAME,
     phase: 'trail',
-    message: trailMessage,
-    trail_events: trail.events,
+    trail_events: pending,
     ...(isLocalMirroredTurn ? { command_turn_unbound: true, local_turn: true } : {}),
     ...(telemetry?.model?.id
       ? {
@@ -3745,27 +3958,21 @@ export async function streamTurnTrailIfChanged(
       : {}),
   }
 
+  record = { ...record, lastAttemptAt: now }
   const secrets = [token, state.connection_capability]
-  let res
+  let outcome
   try {
-    res = await call({
+    const res = await call({
       mcpUrl,
       token,
       name: 'post_session_message',
       arguments: postArgs,
-      timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
+      timeoutMs,
     })
+    outcome = parseTrailPostOutcome(res, secrets)
   } catch (err) {
-    const refusal = extractThrownTrailRefusal(err, secrets)
-    recordTrailRefusalState(connectionId, connectionsDir, {
-      startedAt: marker.startedAt,
-      now,
-      reason: 'server_refused',
-      refusal,
-    })
-    return { streamed: false, reason: 'server_refused', refusal }
+    outcome = { ok: false, reason: 'server_refused', refusal: extractThrownTrailRefusal(err, secrets) }
   }
-  const outcome = parseTrailPostOutcome(res, secrets)
   if (!outcome.ok) {
     recordTrailRefusalState(connectionId, connectionsDir, {
       startedAt: marker.startedAt,
@@ -3773,27 +3980,89 @@ export async function streamTurnTrailIfChanged(
       reason: outcome.reason,
       refusal: outcome.refusal,
     })
-    return { streamed: false, reason: outcome.reason, refusal: outcome.refusal }
+    return undeliverable(outcome.reason, { refusal: outcome.refusal })
   }
 
+  const sent = { ...(record.sent || {}) }
+  for (const event of pending) sent[event.seq] = trailEventFingerprint(event)
+  record = { ...record, sent, pending: [], lastSentAt: now }
+  save()
   try {
-    ensurePrivateDir(connectionsDir)
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        startedAt: marker.startedAt,
-        signature: trail.signature,
-        lastSentAt: now,
-        eventCount: trail.events.length,
-      }),
-      { mode: 0o600 },
-    )
     fs.rmSync(trailRefusalPath(connectionId, connectionsDir), { force: true })
   } catch {
     /* non-fatal */
   }
+  return { streamed: true, sent: pending.length, eventCount: record.eventCount }
+}
 
-  return { streamed: true, eventCount: trail.events.length, signature: trail.signature }
+/**
+ * How long the Activity update sent just before a reply or at Stop
+ * (`flushTurnTrailBeforeReply`) may take. The reply waits for it, and both hooks that send
+ * one have a hard limit: PreToolUse gets 10 seconds (`timeout` in hooks.json) and writes its
+ * answer only after the update returns, so a hook stopped at that limit writes nothing and
+ * the reply goes out with nothing it stamped; Stop gets 30 seconds, shared with the fallback
+ * reply, commit reports, the idle heartbeat and the turn's completion. The PreToolUse hook
+ * itself measured about 0.06 s end to end here (node start, imports, stamping, writing the
+ * line); 6 seconds for the update leaves 4 for that plus reading the turn's part of the
+ * transcript. An update that runs out of time is a failed delivery like any other: its
+ * steps stay pending and are logged. A test holds this below the hooks.json limits.
+ */
+export const TRAIL_FLUSH_TIMEOUT_MS = 6_000
+
+/**
+ * Send the turn's not-yet-delivered steps as one live Activity update before a reply goes
+ * out (an explicit reply in PreToolUse; `when: 'pre_reply'`) or before Stop closes the turn
+ * (`when: 'stop'`), so they land on the turn DevSpec has open; DevSpec copies the turn's
+ * steps onto the finished reply, which carries none itself. Nothing new since the last
+ * delivery means no call. The reply and Stop go on whatever happens here: steps that could
+ * not be delivered are logged as one `[devspec-trail]` line saying how many and why.
+ */
+export async function flushTurnTrailBeforeReply(
+  state,
+  {
+    connectionsDir = CONNECTIONS_DIR,
+    call = mcpToolsCall,
+    home = os.homedir(),
+    now = Date.now(),
+    transcriptPath = null,
+    when = 'pre_reply',
+    log = (line) => process.stderr.write(line),
+  } = {},
+) {
+  let result
+  try {
+    result = await streamTurnTrailIfChanged(state, {
+      connectionsDir,
+      call,
+      home,
+      now,
+      flush: true,
+      transcriptPath,
+      timeoutMs: TRAIL_FLUSH_TIMEOUT_MS,
+      log,
+    })
+  } catch (err) {
+    result = {
+      streamed: false,
+      reason: 'flush_error',
+      refusal: { message: err instanceof Error ? err.message : String(err) },
+    }
+  }
+  if (!result?.streamed && UNDELIVERED_REASONS.has(result?.reason)) {
+    try {
+      log(
+        `[devspec-trail] ${JSON.stringify({
+          reason: `${when}_flush_failed`,
+          undelivered: result.undelivered ?? null,
+          flush: result.reason,
+          ...(result.refusal ? { refusal: result.refusal } : {}),
+        })}\n`,
+      )
+    } catch {
+      /* a diagnostic never holds up the reply */
+    }
+  }
+  return result
 }
 
 /**
@@ -4536,6 +4805,24 @@ export async function handleMirrorTurn(
         { conversationId: effectiveConvId },
       )
       const outstandingIds = marker ? readOwnedIds(connectionId, marker, connectionsDir) : []
+      // Whether the live stream delivered any of this turn's steps before Stop (read before
+      // Stop's own flush below, which would otherwise always make it true).
+      const hadStreamedTrail = Boolean(
+        typeof marker?.startedAt === 'number' &&
+          deliveredStepCount(readTurnTrailState(connectionId, connectionsDir, marker.startedAt)) > 0,
+      )
+      // The turn's steps not delivered yet go to DevSpec now, while the turn is still open
+      // there: before it is held or closed, before any fallback reply, and before the turn
+      // marker goes (a poller tick that finds no marker can end the turn first). Whatever
+      // cannot be delivered is logged (item 69b72464).
+      if (marker && !marker.held) {
+        await flushTurnTrailBeforeReply(state, {
+          connectionsDir,
+          call,
+          transcriptPath: effectiveTranscriptPath,
+          when: 'stop',
+        })
+      }
       // Keep all waiting check work in one pause until handled — even if the
       // parent's last background launch already finished first (`outstandingIds`
       // is empty) while a batched check ruling still has entries remaining
@@ -4670,17 +4957,12 @@ export async function handleMirrorTurn(
       // reached Stop without resumed parent work, keep the notice/check silent
       // instead of scraping notice-only text as the command reply (decision 02f4ce2b).
 
-      let hadStreamedTrail = false
-      try {
-        const tsRaw = JSON.parse(
-          fs.readFileSync(trailStatePath(connectionId, connectionsDir), 'utf8'),
-        )
-        hadStreamedTrail = Boolean(
-          tsRaw && typeof marker?.startedAt === 'number' && tsRaw.startedAt === marker.startedAt,
-        )
-      } catch {
-        hadStreamedTrail = false
-      }
+      // How many steps the turn has, for a fallback reply with no words of its own; read
+      // before the turn's record goes with the marker.
+      const turnStepCount =
+        typeof marker?.startedAt === 'number'
+          ? (readTurnTrailState(connectionId, connectionsDir, marker.startedAt)?.eventCount ?? 0)
+          : 0
 
       const hadExplicitReply = consumeExplicitReplyMarker(connectionId, connectionsDir)
       // Read before the marker goes: a turn woken only by DevSpec notices or check jobs
@@ -4712,9 +4994,11 @@ export async function handleMirrorTurn(
 
       // Session fallback reply: if this turn ran on an attached session (either a remote wake
       // OR a local terminal prompt mirrored to the session) and the agent ended the turn
-      // without calling post_session_message, extract the assistant's final response +
-      // work_trail from the transcript and post it so the session room never misses the reply
-      // or leaves an open streaming trail bubble as "No response".
+      // without calling post_session_message, extract the assistant's final response from
+      // the transcript and post it so the session room never misses the reply or leaves an
+      // open streaming trail bubble as "No response". The turn's steps were already sent
+      // above; the reply itself carries no Activity (no trail_events, no work_trail):
+      // DevSpec copies the attempt's steps onto it.
       const isAutomationTurn =
         workSubjectFromMarker(marker, { localTurn: state?.local_turn })?.kind === 'automation_run'
       const isRemoteTurn = Boolean(marker?.remoteTurn || parsedHookInput?.remote_turn === true)
@@ -4789,22 +5073,6 @@ export async function handleMirrorTurn(
         !isUnboundBgContinuation &&
         (isRemoteTurn || isLocalMirroredTurn || hadStreamedTrail)
       ) {
-        let trail = { markdown: '', events: [] }
-        if (effectiveTranscriptPath && fs.existsSync(effectiveTranscriptPath)) {
-          try {
-            trail = extractAntigravityTrailFromTranscript(
-              fs.readFileSync(effectiveTranscriptPath, 'utf8'),
-              {
-                sinceMs: marker?.startedAt ?? null,
-                excludedRanges: marker?.excludedRanges ?? [],
-                stopAtReply: false,
-                transcriptPath: effectiveTranscriptPath,
-              },
-            )
-          } catch {
-            /* ignore */
-          }
-        }
         const replySinceMs =
           typeof marker?.resumedFromPauseAt === 'number' && Number.isFinite(marker.resumedFromPauseAt)
             ? Math.max(marker?.startedAt ?? 0, marker.resumedFromPauseAt)
@@ -4827,8 +5095,8 @@ export async function handleMirrorTurn(
           (hasPauseExclusion
             ? transcriptReply
             : (text ? prepareAgentMirrorText(text) : null) || transcriptReply) ||
-          (hadStreamedTrail && trail.events.length > 0
-            ? `Completed ${trail.events.length} step${trail.events.length === 1 ? '' : 's'}.`
+          (hadStreamedTrail && turnStepCount > 0
+            ? `Completed ${turnStepCount} step${turnStepCount === 1 ? '' : 's'}.`
             : null)
         if (rawStopText) {
           const telemetry = connectionId ? readConnectionTelemetry(connectionId) : null
@@ -4844,7 +5112,6 @@ export async function handleMirrorTurn(
                   local_turn: true,
                 }
               : {}),
-            ...(trail.events.length > 0 ? { trail_events: trail.events } : {}),
             ...(telemetry ? { agent_stats: telemetry } : {}),
             ...(telemetry?.model?.id
               ? {

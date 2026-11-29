@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.29.15
+
+- **Every step of a turn reaches Activity, once, as it happens.** Posting a progress message in the room no longer ends your agent's Activity: the commands it runs afterwards, and everything up to its final answer, appear too. Each live update carries only the steps DevSpec does not have yet (or whose details changed, such as a task title learned later), so a long turn no longer resends its whole list on every tool call. When the turn ends, any steps not delivered yet are sent before the turn is closed.
+- **Faster on long conversations.** On each tool call the plugin reads only the current turn's part of Antigravity's conversation file, and not at all when it has not changed. A step from an earlier turn that Antigravity stored shortened no longer makes it load the full conversation.
+- **Checks, notices and automations show their work in Activity.** While your agent handles one of these in a room, its steps appear in Activity like any other work. Outside a room nothing is sent. Steps of a check or notice handled in the middle of a room command stay out of that command's Activity.
+- **Nothing is dropped silently.** A step DevSpec refuses, or that cannot be read or sent, stays queued for the next update, and the plugin writes a `[devspec-trail]` line saying how many steps did not arrive and why.
+- **Activity is a live stream of steps; replies carry none.** Your agent's steps now reach DevSpec only as live Activity updates sent while it works, each carrying just the structured steps Activity is built from (no `message`, no text copy of the list). Replies, including the fallback reply posted when a turn ends without one, carry no Activity at all: just before a reply goes out, the plugin sends any steps DevSpec does not have yet as one last live update, so they land before the reply closes the turn, and DevSpec shows the turn's steps with the finished reply. When every step has already been sent, no extra call is made. Steps or a `work_trail` the agent puts on a reply itself are dropped.
+- **Nothing is trimmed to fit a reply.** Replies no longer have to squeeze a long Activity list into Antigravity's 64 KiB hook line. A reply waits at most 6 seconds for the last live update; if that update is refused or times out, the reply still goes out and the plugin writes one `[devspec-trail]` line saying how many steps DevSpec did not receive and why.
+- Requires a DevSpec server that accepts Activity-only updates (a live update with no `message`).
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.14
 
 - **Dependency updates follow DevSpec's current rules.** When your agent handles a dependency update, including a Dependabot or Renovate pull request, a check after it goes live, or an update held back, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.

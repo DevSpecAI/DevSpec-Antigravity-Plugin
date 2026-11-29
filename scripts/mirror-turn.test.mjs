@@ -36,6 +36,16 @@ import {
 } from './mirror-turn.mjs'
 import { runPostToolDispatch } from './post-tool-dispatch.mjs'
 
+/**
+ * Moves the live Activity stream's last attempt back a minute, as if the next tool call
+ * came later than TRAIL_UPDATE_MIN_INTERVAL_MS, which it does in real use but not here.
+ */
+function letTrailIntervalPass(connectionId, dir) {
+  const file = path.join(dir, `${connectionId}.trail-state.json`)
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'))
+  fs.writeFileSync(file, JSON.stringify({ ...record, lastAttemptAt: record.lastAttemptAt - 60_000 }))
+}
+
 describe('resolveHookConversationId', () => {
   it('prefers CLAUDE_CODE_SESSION_ID env (the value write stamps)', () => {
     assert.equal(
@@ -457,7 +467,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('posts a fallback post_session_message with work_trail on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
+  it('flushes the turn steps as a live update, then posts a fallback post_session_message with no Activity on Stop when a remote turn ends without an explicit reply, and skips when explicit reply was posted', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fallback-reply-'))
     try {
       const connId = '44444444-5555-4666-8777-888888888888'
@@ -531,7 +541,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
         },
       )
       assert.equal(stopRes.ok, true)
-      const postCall = calls.find((c) => c.name === 'post_session_message')
+      const posts = calls.filter((c) => c.name === 'post_session_message')
+      assert.equal(posts.length, 2, 'one live Activity update, then the fallback reply')
+      const [flushCall, postCall] = posts
+      assert.equal(flushCall.arguments.phase, 'trail', 'the not-yet-delivered steps go first, as a live update')
+      assert.equal('message' in flushCall.arguments, false)
+      assert.deepEqual(flushCall.arguments.trail_events.map((e) => [e.kind, e.name]), [['tool', 'read']])
       assert.ok(postCall, 'posts fallback reply on Stop when no explicit post_session_message was called')
       assert.equal(postCall.arguments.connection_id, connId)
       assert.equal(postCall.arguments.session_id, sessId)
@@ -540,10 +555,15 @@ describe('Antigravity native hook payload & transcript handling', () => {
         'Everything in readme.md looks clean and up to date.',
       )
       assert.equal(postCall.arguments.work_trail, undefined, 'retired work_trail is never sent on Stop')
-      assert.equal(postCall.arguments.trail_events.length, 1)
-      assert.equal(postCall.arguments.trail_events[0].kind, 'tool')
+      assert.equal('trail_events' in postCall.arguments, false, 'the fallback reply carries no Activity')
+      assert.equal(
+        fs.existsSync(path.join(tmpDir, `${connId}.trail-state.json`)),
+        false,
+        'an ended turn leaves no delivery record behind',
+      )
 
-      // Now verify that when writeExplicitReplyMarker was called during the turn, Stop does NOT post a duplicate reply
+      // Now verify that when writeExplicitReplyMarker was called during the turn, Stop does NOT post a
+      // duplicate reply. It still sends the turn's steps DevSpec has not acknowledged (item 69b72464).
       calls.length = 0
       writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
       writeExplicitReplyMarker(connId, tmpDir)
@@ -560,7 +580,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
           },
         },
       )
-      assert.equal(calls.find((c) => c.name === 'post_session_message'), undefined)
+      const afterReply = calls.filter((c) => c.name === 'post_session_message')
+      assert.deepEqual(
+        afterReply.map((c) => c.arguments.phase),
+        ['trail'],
+        'only the undelivered steps, never a second reply',
+      )
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -818,7 +843,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       // 1 bash tool + 1 domain (claim_work_item) + 1 subagent = 3 Activity events (thinking retired, decision 0c496777)
       assert.equal(extracted.events.length, 3)
       assert.equal(extracted.events.some((e) => e.kind === 'thinking'), false)
-      assert.equal(extracted.markdown.includes('First paragraph of reasoning'), false)
+      assert.equal('markdown' in extracted, false, 'no text copy of the Activity list is built')
+      assert.equal(JSON.stringify(extracted.events).includes('First paragraph of reasoning'), false)
 
       const bashEv = extracted.events[0]
       assert.equal(bashEv.kind, 'tool')
@@ -844,9 +870,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(subEv.children[0].agent, 'Test Runner')
       assert.equal(subEv.children[0].status, 'running')
 
-      assert.match(extracted.markdown, /git status/)
-      assert.equal(extracted.markdown.includes('--short'), false)
-      assert.equal(extracted.markdown.includes('dvs_secret123456789'), false)
+      assert.equal(JSON.stringify(extracted.events).includes('--short'), false, 'raw operands are not sent')
+      assert.equal(JSON.stringify(extracted.events).includes('dvs_secret123456789'), false, 'the token is redacted from every event')
 
       // Stream mid-turn trail via streamTurnTrailIfChanged
       writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
@@ -864,19 +889,23 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].name, 'post_session_message')
       assert.equal(calls[0].arguments.phase, 'trail')
-      assert.equal(calls[0].arguments.message, extracted.markdown)
+      assert.equal('message' in calls[0].arguments, false, 'a live Activity update carries no text copy')
+      assert.equal('work_trail' in calls[0].arguments, false)
       assert.equal(calls[0].arguments.trail_events.length, 3)
 
-      // Immediate second call with unchanged transcript is skipped
+      // A second call with the transcript unchanged sends nothing (past the update interval,
+      // so it is the unchanged transcript that stops it, not the throttle)
       const duplicateStream = await streamTurnTrailIfChanged(state, {
         connectionsDir: tmpDir,
         call: mockCall,
+        now: Date.now() + 60_000,
       })
       assert.equal(duplicateStream.streamed, false)
       assert.equal(duplicateStream.reason, 'unchanged')
       assert.equal(calls.length, 1)
 
-      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true + trail_events (no work_trail)
+      // Append final assistant answer and run Stop -> finalizes turn with complete_turn: true and no Activity on the reply;
+      // every step was already streamed, so Stop sends no extra live update
       fs.appendFileSync(
         transcriptPath,
         JSON.stringify({
@@ -904,9 +933,15 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(finalPost.arguments.complete_turn, true)
       assert.equal(finalPost.arguments.message, 'All checks passed and work item is claimed.')
       assert.equal(finalPost.arguments.work_trail, undefined)
-      assert.equal(finalPost.arguments.trail_events.length, 3)
+      assert.equal('trail_events' in finalPost.arguments, false, 'the fallback reply carries no Activity')
+      assert.equal(
+        calls.filter((c) => c.name === 'post_session_message').length,
+        1,
+        'nothing new since the last live update, so no pre-reply flush',
+      )
 
-      // Sessionless remote turn (e.g. automation run on unattached agent) streams trail without session_id
+      // Outside a room nothing is sent (item 69b72464): neither a remote turn (an automation
+      // run on an unattached agent) nor a local one
       const sessionlessState = {
         ...state,
         session_id: null,
@@ -917,26 +952,88 @@ describe('Antigravity native hook payload & transcript handling', () => {
         connectionsDir: tmpDir,
         call: mockCall,
       })
-      assert.equal(sessionlessRemoteStream.streamed, true)
-      assert.equal(calls.length, 1)
-      assert.equal(calls[0].arguments.connection_id, connId)
-      assert.equal(calls[0].arguments.session_id, undefined)
-      assert.equal(calls[0].arguments.phase, 'trail')
+      assert.equal(sessionlessRemoteStream.streamed, false)
+      assert.equal(sessionlessRemoteStream.reason, 'not_in_room')
+      assert.equal(calls.length, 0)
 
-      // Sessionless local turn does not stream trail
       writeTurnMarker(connId, { startedAt: startedAt + 20, remoteTurn: false, held: false }, tmpDir)
       const sessionlessLocalStream = await streamTurnTrailIfChanged(sessionlessState, {
         connectionsDir: tmpDir,
         call: mockCall,
       })
       assert.equal(sessionlessLocalStream.streamed, false)
-      assert.equal(sessionlessLocalStream.reason, 'not_attached')
+      assert.equal(sessionlessLocalStream.reason, 'not_in_room')
+      assert.equal(calls.length, 0)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
-  it('runPostToolDispatch streams sessionless remote automation trails, retries after pre-claim refusal, and stays silent on unattached local turns', async () => {
+  it('posts a live Activity update with only structured trail_events: no message and no work_trail text copy', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trail-no-text-'))
+    try {
+      const connId = '12121212-3434-4565-8787-909090909090'
+      const sessId = '23232323-4545-4676-8989-010101010101'
+      const transcriptPath = path.join(tmpDir, 'transcript.jsonl')
+      const state = {
+        enabled: true,
+        connection_id: connId,
+        session_id: sessId,
+        local_id: 'conv-trail-no-text',
+        agent_name: 'Antigravity',
+        token: 'dvs_test_tok',
+        mcp_url: 'https://api.devspec.ai/api/mcp',
+        transcript_path: transcriptPath,
+      }
+      fs.writeFileSync(path.join(tmpDir, `${connId}.json`), JSON.stringify(state))
+      const startedAt = Date.parse('2026-11-28T10:00:00.000Z')
+      fs.writeFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-28T10:00:01.000Z',
+          tool_calls: [
+            { name: 'default_api:read_file', args: { Path: '/repo/a.ts', toolAction: 'Reading a.ts' } },
+            { name: 'default_api:run_command', args: { CommandLine: 'npm test', toolAction: 'Running tests' } },
+          ],
+        }) + '\n',
+      )
+      writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
+
+      const calls = []
+      const res = await streamTurnTrailIfChanged(state, {
+        connectionsDir: tmpDir,
+        home: tmpDir,
+        call: async (req) => {
+          calls.push(req)
+          return { ok: true }
+        },
+      })
+      assert.equal(res.streamed, true)
+      assert.equal(calls.length, 1)
+      const args = calls[0].arguments
+      assert.equal(calls[0].name, 'post_session_message')
+      assert.equal(args.phase, 'trail')
+      assert.equal('message' in args, false, 'an Activity update never sends a text copy of the list')
+      assert.equal('work_trail' in args, false)
+      assert.deepEqual(
+        Object.keys(args).sort(),
+        ['agent_name', 'connection_id', 'phase', 'session_id', 'trail_events'],
+      )
+      assert.deepEqual(
+        args.trail_events.map((e) => [e.kind, e.name, e.args]),
+        [
+          ['tool', 'read', '/repo/a.ts'],
+          ['tool', 'bash', 'npm test'],
+        ],
+      )
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('runPostToolDispatch sends nothing outside a room: neither a sessionless remote automation turn nor an unattached local turn (item 69b72464)', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-post-tool-sessionless-'))
     try {
       const connectionsDir = path.join(tmpHome, '.devspec', 'remote-control', 'connections')
@@ -983,16 +1080,10 @@ describe('Antigravity native hook payload & transcript handling', () => {
         }),
       )
 
-      // 1. Sessionless remote automation turn: first call before claim_automation_run is refused by server
+      // 1. Sessionless remote automation turn: outside a room there is nowhere for Activity to go
       writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, connectionsDir)
       const calls = []
-      let failPreClaim = true
       const mockCall = async (req) => {
-        if (req.name === 'post_session_message' && failPreClaim) {
-          const err = new Error('session_id is required when the connection has no running automation run')
-          err.code = 'MCP_TOOL_REFUSAL'
-          throw err
-        }
         calls.push(req)
         return { ok: true }
       }
@@ -1005,26 +1096,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
       })
 
       await runPostToolDispatch(hookPayload, { env: {}, home: tmpHome, call: mockCall })
-      assert.equal(calls.length, 0, 'pre-claim refusal fails non-fatally without recording post')
-      assert.equal(
-        fs.existsSync(path.join(connectionsDir, `${connId}.trail-state.json`)),
-        false,
-        'pre-claim refusal must not latch trail-state.json signature',
-      )
+      assert.equal(calls.filter((c) => c.name === 'post_session_message').length, 0)
 
-      // 2. Once claim_automation_run transitions run to running, the exact same/next post-tool call streams cleanly
-      failPreClaim = false
-      await runPostToolDispatch(hookPayload, { env: {}, home: tmpHome, call: mockCall })
-      const trailPosts = calls.filter((c) => c.name === 'post_session_message')
-      assert.equal(trailPosts.length, 1)
-      assert.equal(trailPosts[0].arguments.connection_id, connId)
-      assert.equal(trailPosts[0].arguments.session_id, undefined)
-      assert.equal(trailPosts[0].arguments.phase, 'trail')
-      assert.equal(trailPosts[0].arguments.work_trail, undefined)
-      assert.match(trailPosts[0].arguments.message, /git status/)
-      assert.equal(trailPosts[0].arguments.message.includes('--porcelain'), false)
-
-      // 3. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
+      // 2. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
       calls.length = 0
       writeTurnMarker(connId, { startedAt: startedAt + 50, remoteTurn: false, held: false }, connectionsDir)
       await runPostToolDispatch(hookPayload, { env: {}, home: tmpHome, call: mockCall })
@@ -1034,7 +1108,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('preserves notice, check-job, and background-task continuation turn context across tool calls without sending unbound room-command trails', async () => {
+  it('preserves notice and background-task continuation turn context across tool calls, sending its steps to Activity and nothing to the room (item 69b72464)', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-nonchat-context-'))
     try {
       const connectionsDir = path.join(tmpHome, '.devspec', 'remote-control', 'connections')
@@ -1107,8 +1181,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
         return { ok: true }
       }
 
-      // 1. Even if .turn was missing when PostToolUse ran, inferTurnContextFromTranscript recovers noticeIds
-      //    and suppresses trail streaming.
+      // 1. Even if .turn was missing when PostToolUse ran, inferTurnContextFromTranscript recovers noticeIds;
+      //    the notice work in a room reaches Activity like any other work.
       await runPostToolDispatch(
         JSON.stringify({
           conversationId: convId,
@@ -1123,10 +1197,15 @@ describe('Antigravity native hook payload & transcript handling', () => {
       )
       const markerAfterTool = readTurnMarker(connId, connectionsDir)
       assert.deepEqual(markerAfterTool?.noticeIds, [noticeId])
+      const noticeTrail = calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail')
+      assert.equal(noticeTrail.length, 1, 'the notice turn sends its step to Activity')
+      assert.equal(noticeTrail[0].arguments.session_id, sessionId)
+      assert.equal('message' in noticeTrail[0].arguments, false)
+      assert.equal(noticeTrail[0].arguments.trail_events.length, 1)
       assert.equal(
-        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail').length,
+        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail').length,
         0,
-        'notice turn tool call must never stream a phase:trail post',
+        'nothing is said in the room',
       )
 
       // 2. Stop holds .turn open because background task `${convId}/task-2` is in flight!
@@ -1185,8 +1264,10 @@ describe('Antigravity native hook payload & transcript handling', () => {
         'background task stdout containing owner_message JSON must not set otherWake on a notice turn',
       )
 
-      // 4. Tool call during the background-task continuation turn still preserves noticeIds and sends no trail
+      // 4. Tool call during the background-task continuation turn still preserves noticeIds; only its new
+      //    step goes to Activity, and nothing to the room
       calls.length = 0
+      letTrailIntervalPass(connId, connectionsDir)
       await runPostToolDispatch(
         JSON.stringify({
           conversationId: convId,
@@ -1199,10 +1280,17 @@ describe('Antigravity native hook payload & transcript handling', () => {
         }),
         { env: {}, home: tmpHome, call: mockCall },
       )
+      const continuationTrail = calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase === 'trail')
+      assert.equal(continuationTrail.length, 1)
+      assert.deepEqual(
+        continuationTrail[0].arguments.trail_events.map((e) => [e.seq, e.kind]),
+        [[2, 'tool']],
+        'only the step DevSpec does not have yet, under its own seq',
+      )
       assert.equal(
-        calls.filter((c) => c.name === 'post_session_message').length,
+        calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail').length,
         0,
-        'background continuation of notice turn must never post trail or room chat answer',
+        'background continuation of notice turn must never post a room chat answer',
       )
 
       // 5. Final Stop reconciles the finished background task, ends the notice turn quietly without scraping terminal text, and completes the turn!
@@ -1216,7 +1304,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(stopFinal.busy, false)
       assert.equal(readTurnMarker(connId, connectionsDir), null)
       const postCalls = calls.filter((c) => c.name === 'post_session_message')
-      assert.equal(postCalls.length, 0, 'notice turn that finished without calling post_session_message must not scrape terminal text on Stop')
+      assert.equal(postCalls.length, 0, 'notice turn that finished without calling post_session_message must not scrape terminal text on Stop, and every step was already delivered')
       assert.equal(calls.filter((c) => c.name === 'report_complete').length, 1)
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
@@ -1292,9 +1380,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
       }),
     ].join('\n')
 
-    const { events, markdown } = extractAntigravityTrailFromTranscript(lines, {
+    const extracted = extractAntigravityTrailFromTranscript(lines, {
       stopAtReply: false,
     })
+    const { events } = extracted
+    assert.equal('markdown' in extracted, false)
     assert.equal(events.length, 3)
     assert.deepEqual(
       events.map((e) => ({ domain: e.domain, action: e.action, id: e.id, title: e.title })),
@@ -1304,10 +1394,11 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { domain: 'implementation', action: 'recorded', id: taskId, title: taskTitle },
       ],
     )
-    assert.ok(!markdown.includes('feat/unify-pending-memory-view-5773f417'))
-    assert.ok(markdown.includes(`\`create_task\` — \`${taskTitle}\``))
-    assert.ok(markdown.includes(`\`claim_work_item\` — \`${taskTitle}\``))
-    assert.ok(markdown.includes(`\`record_implementation\` — \`${taskTitle}\``))
+    assert.ok(!JSON.stringify(events).includes('feat/unify-pending-memory-view-5773f417'))
+    assert.deepEqual(
+      events.map((e) => e.name),
+      ['create_task', 'claim_work_item', 'record_implementation'],
+    )
   })
 
   it('does not mistake read_file outputs containing "parentTaskId" after an earlier run_command step for a background command launch', async () => {
@@ -1776,7 +1867,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(requestRefForWrite(readRequestState(connId, { dir: connectionsDir })), null)
 
       // 4b. A quiet notice investigation step running after task-415 finished MUST NOT
-      //     stream into the room's command trail while the notice pause is open (02f4ce2b).
+      //     stream into the room's command trail while the notice pause is open (02f4ce2b,
+      //     a2d9f38f): the command's turn is the only one DevSpec has open, so the step is
+      //     withheld, and logged rather than dropped silently (item 69b72464).
       const noticeStepAt = Date.now()
       fs.appendFileSync(
         transcriptPath,
@@ -1790,6 +1883,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
         }) + '\n',
       )
       const quietTrailCalls = []
+      const quietLog = []
       const quietTrailRes = await streamTurnTrailIfChanged(
         {
           connection_id: connId,
@@ -1805,11 +1899,16 @@ describe('Antigravity native hook payload & transcript handling', () => {
             quietTrailCalls.push(req)
             return { ok: true }
           },
+          log: (line) => quietLog.push(line),
         },
       )
       assert.equal(quietTrailRes.streamed, false)
-      assert.equal(quietTrailRes.reason, 'notice_turn')
+      assert.equal(quietTrailRes.reason, 'unchanged')
       assert.equal(quietTrailCalls.length, 0)
+      assert.equal(quietLog.length, 1)
+      const withheldLine = JSON.parse(quietLog[0].replace(/^\[devspec-trail\] /, ''))
+      assert.equal(withheldLine.reason, 'pause_steps_withheld')
+      assert.equal(withheldLine.withheld, 1)
 
       // 4c. Once done with the quiet notice, the agent runs `devspec-serve-request.mjs resume`:
       //     immediately restores heldParent + reqId and excludes the entire pause window!
@@ -2099,7 +2198,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
         },
       )
       assert.equal(trailCalls.length, 1)
-      const trailMsg = String(trailCalls[0].arguments.message)
+      assert.equal('message' in trailCalls[0].arguments, false)
+      const trailMsg = JSON.stringify(trailCalls[0].arguments.trail_events)
       assert.ok(trailMsg.includes('before-pause.ts'))
       assert.ok(trailMsg.includes('after-resume.ts'))
       assert.equal(trailMsg.includes('Check Reviewer'), false)
@@ -2417,7 +2517,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(readTurnMarker(connId, connectionsDir)?.checkJobRuled, false)
       assert.equal(isCurrentTurnCheckJobOnly(connId, { dir: connectionsDir }), true)
 
-      // 2. Subsequent check-only read_file before batch 2 MUST stay in check-job pause (no restore, no trail)!
+      // 2. Subsequent check-only read_file before batch 2 MUST stay in check-job pause: no restore, and
+      //    the check's step never reaches the command's Activity (only the command's own earlier step does)
       fs.appendFileSync(
         transcriptPath,
         JSON.stringify({
@@ -2437,7 +2538,16 @@ describe('Antigravity native hook payload & transcript handling', () => {
         { home: tmpHome, env: {}, call: fakeCall },
       )
       assert.equal(isCurrentTurnCheckJobOnly(connId, { dir: connectionsDir }), true)
-      assert.equal(calls.some((c) => c.name === 'post_session_message'), false)
+      const pausePosts = calls.filter((c) => c.name === 'post_session_message')
+      assert.equal(pausePosts.length, 1)
+      assert.equal(pausePosts[0].arguments.phase, 'trail')
+      assert.deepEqual(
+        pausePosts[0].arguments.trail_events.map((e) => e.args),
+        ['/tmp/parent-before.ts'],
+        "only the command's own step; the check's is withheld",
+      )
+      calls.length = 0
+      letTrailIntervalPass(connId, connectionsDir)
 
       // 3. Final batch (settled: true, remaining: 0) marks checkJobRuled = true;
       //    after explicit resume, the next resumed parent tool streams while excluding batch2-check-file.ts!
@@ -2489,8 +2599,12 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(readTurnMarker(connId, connectionsDir)?.heldParent, null)
       const trailPost = calls.find((c) => c.name === 'post_session_message')
       assert.ok(trailPost, 'expected resumed parent trail to stream')
-      assert.ok(String(trailPost.arguments.message).includes('resumed-parent.ts'))
-      assert.equal(String(trailPost.arguments.message).includes('batch2-check-file.ts'), false)
+      assert.equal('message' in trailPost.arguments, false)
+      assert.deepEqual(
+        trailPost.arguments.trail_events.map((e) => e.args),
+        ['/tmp/resumed-parent.ts'],
+        'only the new step; the check step stays out',
+      )
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
@@ -3197,8 +3311,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('excludes pause steps from explicit post_session_message work_trail attached by PreToolUse (02f4ce2b, a2d9f38f)', async () => {
-    const { prepareDevspecToolInput } = await import('./devspec-tool-input.mjs')
+  it('excludes pause steps from the pre-reply Activity flush PreToolUse sends before an explicit post_session_message (02f4ce2b, a2d9f38f)', async () => {
+    const { runDevspecToolInput } = await import('./devspec-tool-input.mjs')
     const { writeLocalBond } = await import('./remote-control-state.mjs')
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-explicit-trail-exclude-'))
     try {
@@ -3261,8 +3375,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
           .join('\n') + '\n',
       )
 
-      const out = prepareDevspecToolInput(
-        {
+      const flushCalls = []
+      const out = await runDevspecToolInput(
+        JSON.stringify({
           conversationId: convId,
           transcriptPath,
           tool_name: 'call_mcp_tool',
@@ -3271,15 +3386,26 @@ describe('Antigravity native hook payload & transcript handling', () => {
             ToolName: 'post_session_message',
             Arguments: { message: 'All done!', complete_turn: true },
           },
+        }),
+        {
+          home: tmpHome,
+          env: {},
+          call: async (req) => {
+            flushCalls.push(req)
+            return { ok: true }
+          },
+          log: () => {},
         },
-        { home: tmpHome, env: {} },
       )
       const args = out?.hookSpecificOutput?.updatedInput?.Arguments
       assert.equal(args?.work_trail, undefined, 'explicit reply omits raw work_trail')
-      assert.ok(Array.isArray(args?.trail_events) && args.trail_events.length > 0, 'expected explicit reply to attach trail_events')
-      assert.ok(JSON.stringify(args.trail_events).includes('command-before.ts'))
-      assert.ok(JSON.stringify(args.trail_events).includes('command-after.ts'))
-      assert.equal(JSON.stringify(args.trail_events).includes('quiet-check-helper.ts'), false)
+      assert.equal(args?.trail_events, undefined, 'explicit reply carries no Activity')
+      assert.equal(flushCalls.length, 1, 'the turn steps go as one live update before the reply')
+      assert.equal(flushCalls[0].arguments.phase, 'trail')
+      const flushed = JSON.stringify(flushCalls[0].arguments.trail_events)
+      assert.ok(flushed.includes('command-before.ts'))
+      assert.ok(flushed.includes('command-after.ts'))
+      assert.equal(flushed.includes('quiet-check-helper.ts'), false)
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
