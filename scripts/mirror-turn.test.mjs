@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   resolveHookConversationId,
   selectBoundState,
@@ -396,7 +397,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
     const waiter = launchedAntigravityBackgroundWork(
       'default_api:run_command',
       {
-        CommandLine: 'node "/home/user/.gemini/config/plugins/devspec/scripts/devspec-remote-wait.mjs" --connection-id "conn-1" --owner-pid "$PPID" --pending',
+        // This plugin's own scripts, by their real path (item 70067119).
+        CommandLine: `node "${path.join(path.dirname(fileURLToPath(import.meta.url)), 'devspec-remote-wait.mjs')}" --connection-id "conn-1" --owner-pid "$PPID" --pending`,
         WaitMsBeforeAsync: 500,
       },
       { output: 'Command sent to background with background task ID: task-wait-1' },
@@ -407,6 +409,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
       'run_command',
       {
         CommandLine: 'node scripts/devspec-remote-listen.mjs --connection-id conn-1',
+        Cwd: path.dirname(path.dirname(fileURLToPath(import.meta.url))),
       },
       { output: 'TaskId: task-listen-1' },
     )
@@ -1666,13 +1669,17 @@ describe('Antigravity native hook payload & transcript handling', () => {
       launchedAntigravityBackgroundWork,
     } = await import('./mirror-turn.mjs')
 
-    // Actual invocations of plugin plumbing scripts remain excluded.
+    // Actual invocations of THIS plugin's plumbing scripts remain excluded (items
+    // 85ced7c4, 70067119): the script, resolved to a full path, is in its scripts folder.
+    const { fileURLToPath: toPath } = await import('node:url')
+    const SCRIPTS = path.dirname(toPath(import.meta.url))
+    const PLUGIN = path.dirname(SCRIPTS)
     const directPlumbing = [
-      'node "/home/user/.gemini/config/plugins/devspec/scripts/devspec-remote-wait.mjs" --pending',
-      'export PATH="/tmp/bin:$PATH" # devspec-git-observer v1\nnode "$HOME/.gemini/config/plugins/devspec/scripts/devspec-remote-listen.mjs" --connection-id abc',
-      'nohup node /opt/devspec/scripts/devspec-remote-poll.mjs --connection-id abc',
-      './scripts/devspec-remote-wait.mjs --from-end',
-      'bash -c "node /opt/devspec/scripts/devspec-remote-poll.mjs"',
+      `node "${SCRIPTS}/devspec-remote-wait.mjs" --pending`,
+      `export PATH="/tmp/bin:$PATH" # devspec-git-observer v1\nnode "${SCRIPTS}/devspec-remote-listen.mjs" --connection-id abc`,
+      `nohup node "${SCRIPTS}/devspec-remote-poll.mjs" --connection-id abc`,
+      `cd "${PLUGIN}" && ./scripts/devspec-remote-wait.mjs --from-end`,
+      `bash -c "node '${SCRIPTS}/devspec-remote-poll.mjs'"`,
     ]
     for (const cmd of directPlumbing) {
       assert.equal(isRemotePlumbingBackgroundCommand(cmd), true, `expected plumbing: ${cmd}`)
@@ -1724,23 +1731,84 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.deepEqual(reqLaunch, { key: 'conv-1/task-521', alias: null, kind: 'shell', notifies: true })
     }
 
-    // Direct plugin helper invocations like connect/mcp-call remain filtered in isRemotePlumbingToolCall.
-    assert.equal(
-      isRemotePlumbingShellCommand('PLUGIN_DIR="$HOME/.gemini/config/plugins/devspec"; node "$PLUGIN_DIR/scripts/devspec-remote-connect.mjs" --owner-pid "$PPID"'),
-      true,
-    )
-    assert.equal(
-      isRemotePlumbingShellCommand('node /opt/devspec/scripts/mcp-call.mjs heartbeat_connection "{}"'),
-      true,
-    )
+    // Direct plugin helper invocations like connect/mcp-call remain filtered in isRemotePlumbingToolCall:
+    // the plugin's own documented connect command, through its PLUGIN_DIR variable and fallback.
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-70067119-home-'))
+    try {
+      const installed = path.join(fakeHome, '.gemini', 'config', 'plugins', 'devspec', 'scripts')
+      fs.mkdirSync(installed, { recursive: true })
+      assert.equal(
+        isRemotePlumbingShellCommand(
+          'PLUGIN_DIR="$HOME/.gemini/config/plugins/devspec"; [ -d "$PLUGIN_DIR" ] || PLUGIN_DIR="$HOME/.gemini/config/plugins/antigravity-devspec-autopilot-extension"; node "$PLUGIN_DIR/scripts/devspec-remote-connect.mjs" --owner-pid "$PPID"',
+          { env: { HOME: fakeHome }, scriptsDir: installed },
+        ),
+        true,
+      )
+      assert.equal(isRemotePlumbingBackgroundCommand('node ~/.gemini/config/plugins/devspec/scripts/devspec-remote-wait.mjs', { env: { HOME: fakeHome }, scriptsDir: installed }), true)
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true })
+    }
+    assert.equal(isRemotePlumbingShellCommand(`node "${SCRIPTS}/mcp-call.mjs" heartbeat_connection "{}"`), true)
 
     // Arbitrarily nested shell wrappers have no numeric depth cap (3c5147a7 / 91d7b47c).
     const deepPlumbing =
       'sh -c "bash -c \'zsh -c \\"sh -c \\\\\\"bash -c \\\\\\\\\\\\\\"node scripts/devspec-remote-wait.mjs --pending\\\\\\\\\\\\\\"\\\\\\"\\" \'"'
-    assert.equal(isRemotePlumbingBackgroundCommand(deepPlumbing), true)
+    assert.equal(isRemotePlumbingBackgroundCommand(deepPlumbing, { cwd: PLUGIN }), true)
     const deepNonPlumbing =
       'sh -c "bash -c \'zsh -c \\"sh -c \\\\\\"git commit -m devspec-remote-wait.mjs\\\\\\"\\" \'"'
     assert.equal(isRemotePlumbingBackgroundCommand(deepNonPlumbing), false)
+  })
+
+  it('recognises plumbing by the real path of the script it runs, through wrappers, and never by name alone (70067119)', async () => {
+    const { isDevSpecListener, isRemotePlumbingBackgroundCommand: bg, isRemotePlumbingShellCommand: shell } = await import('./requests.mjs')
+    const { fileURLToPath: toPath } = await import('node:url')
+    const SCRIPTS = path.dirname(toPath(import.meta.url))
+
+    // A same-named script in another folder (say, another DevSpec plugin's checkout)
+    // is real work, and so is a name that is only text.
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'devspec-70067119-other-'))
+    try {
+      fs.mkdirSync(path.join(elsewhere, 'scripts'))
+      const work = [
+        `node ${elsewhere}/scripts/devspec-remote-wait.mjs --pending`,
+        `cd ${elsewhere} && node scripts/devspec-remote-poll.mjs`,
+        `node /home/someone/Software_Projects/DevSpec-Grok-Build-Plugin/hooks/scripts/devspec-remote-listen.mjs`,
+        `cat <<'EOF' > notes.md\nnode ${SCRIPTS}/devspec-remote-wait.mjs\nEOF`,
+        `echo "node '${SCRIPTS}/devspec-remote-poll.mjs'"`,
+        `timeout 600 npm test -- devspec-remote-wait.mjs`,
+      ]
+      for (const cmd of work) {
+        assert.equal(bg(cmd), false, `should be work: ${cmd}`)
+        assert.equal(shell(cmd), false, `should be work: ${cmd}`)
+      }
+      // A relative path resolves against the folder the command runs in.
+      assert.equal(isDevSpecListener({ CommandLine: 'node scripts/devspec-remote-wait.mjs', Cwd: elsewhere }), false)
+      assert.equal(isDevSpecListener({ CommandLine: 'node scripts/devspec-remote-wait.mjs', Cwd: path.dirname(SCRIPTS) }), true)
+    } finally {
+      fs.rmSync(elsewhere, { recursive: true, force: true })
+    }
+
+    // The plugin's own scripts through a time limit, a priority change, PowerShell or
+    // the Windows command shell are plumbing.
+    const wrapped = [
+      `timeout 3600 node "${SCRIPTS}/devspec-remote-wait.mjs" --pending`,
+      `timeout -s KILL --preserve-status 10m node "${SCRIPTS}/devspec-remote-listen.mjs"`,
+      `nice -n 10 node "${SCRIPTS}/devspec-remote-poll.mjs"`,
+      `nice timeout 60 node "${SCRIPTS}/devspec-remote-wait.mjs"`,
+      `pwsh -NoProfile -Command "& node '${SCRIPTS}/devspec-remote-wait.mjs' --pending"`,
+      `powershell -Command node "'${SCRIPTS}/devspec-remote-listen.mjs'"`,
+      `cmd /c node "'${SCRIPTS}/devspec-remote-poll.mjs'"`,
+      `cmd.exe /C "node '${SCRIPTS}/devspec-remote-wait.mjs'"`,
+    ]
+    for (const cmd of wrapped) assert.equal(bg(cmd), true, `should be plumbing: ${cmd}`)
+
+    // A Windows path with single backslashes is read literally.
+    const win = { scriptsDir: 'C:\\Users\\Ali\\.gemini\\config\\plugins\\devspec\\scripts' }
+    assert.equal(bg('node C:\\Users\\Ali\\.gemini\\config\\plugins\\devspec\\scripts\\devspec-remote-wait.mjs --pending', win), true)
+    assert.equal(bg('node "C:\\Users\\Ali\\.gemini\\config\\plugins\\devspec\\scripts\\devspec-remote-listen.mjs"', win), true)
+    assert.equal(bg('pwsh -Command "& node C:\\Users\\Ali\\.gemini\\config\\plugins\\devspec\\scripts\\devspec-remote-poll.mjs"', win), true)
+    assert.equal(bg('cmd /c node c:\\users\\ali\\.gemini\\config\\plugins\\devspec\\scripts\\devspec-remote-poll.mjs', win), true, 'Windows paths compare without case')
+    assert.equal(bg('node C:\\Work\\other-plugin\\scripts\\devspec-remote-wait.mjs', win), false)
   })
 
   it('restores parked room task, active request, trail streaming, and Stop fallback when held background work completes mid-turn after a for_the_record notice (972c8895)', async () => {

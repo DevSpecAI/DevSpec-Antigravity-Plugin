@@ -42,6 +42,7 @@ import {
   extractBackgroundCommandTaskId,
   isRemotePlumbingBackgroundCommand,
   isRemotePlumbingShellCommand,
+  toolCommandCwd,
   NO_REQUEST,
   notifiedKeys,
   openRequest,
@@ -1902,7 +1903,7 @@ export function reconcileCompletedOwnedWork(
         )
         const isDaemon =
           runCommandInput?.IsDaemon === true || runCommandInput?.IsDaemon === 'true'
-        const isPlumbing = isDaemon || isRemotePlumbingBackgroundCommand(cmdLine)
+        const isPlumbing = isDaemon || isRemotePlumbingBackgroundCommand(cmdLine, { cwd: toolCommandCwd(runCommandInput) })
         if (!isPlumbing) {
           const id = bgId
           const label =
@@ -2072,7 +2073,7 @@ export function launchedAntigravityBackgroundWork(toolName, toolInput, toolRespo
   if (name === 'run_command' || name === 'default_api:run_command') {
     if (input.IsDaemon === true) return null
     const cmdLine = String(input.CommandLine || input.command || '')
-    if (isRemotePlumbingBackgroundCommand(cmdLine)) {
+    if (isRemotePlumbingBackgroundCommand(cmdLine, { cwd: toolCommandCwd(input) })) {
       return null
     }
     const outText =
@@ -2116,7 +2117,7 @@ export function launchedAntigravityBackgroundWork(toolName, toolInput, toolRespo
   // Claude Code / generic Agent or Bash background task support
   if (name === 'Bash' && (input.run_in_background === true || resp.backgroundTaskId)) {
     const cmdLine = String(input.command || input.CommandLine || '')
-    if (isRemotePlumbingBackgroundCommand(cmdLine)) {
+    if (isRemotePlumbingBackgroundCommand(cmdLine, { cwd: toolCommandCwd(input) })) {
       return null
     }
     const id = resp.backgroundTaskId || resp.task_id || resp.id
@@ -2966,7 +2967,7 @@ export function isSessionReplyToolCall(toolName, args = {}) {
   }
   if (name === 'run_command' || name === 'default_api:run_command' || name === 'Bash') {
     const cmdLine = String(effectiveArgs?.CommandLine || effectiveArgs?.command || '')
-    if (isRemotePlumbingShellCommand(cmdLine)) {
+    if (isRemotePlumbingShellCommand(cmdLine, { cwd: toolCommandCwd(effectiveArgs) })) {
       if (cmdLine.includes('post_session_message') && !/phase\s*:\s*['"]trail['"]/.test(cmdLine)) {
         return true
       }
@@ -3010,7 +3011,7 @@ export function isRemotePlumbingToolCall(toolName, args = {}) {
   }
   if (name === 'run_command' || name === 'default_api:run_command' || name === 'Bash') {
     const cmdLine = String(effectiveArgs?.CommandLine || effectiveArgs?.command || '')
-    if (isRemotePlumbingShellCommand(cmdLine)) {
+    if (isRemotePlumbingShellCommand(cmdLine, { cwd: toolCommandCwd(effectiveArgs) })) {
       return true
     }
   }

@@ -611,19 +611,31 @@ const NODE_NON_EXEC_FLAGS = new Set([
   '--check',
 ])
 
+/**
+ * Split a shell command line into simple commands (one token list each), the way
+ * a POSIX shell would: `;`, newlines, `&&`, `||`, `|` and `&` separate them, and
+ * quotes and backslashes are removed as the shell removes them.
+ *
+ * Inside double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a
+ * newline, exactly as in bash, so `"C:\Users\me\x.mjs"` keeps its backslashes. An
+ * unquoted Windows path (`C:\Users\…`, `\\server\share`) also keeps them: those
+ * commands run in PowerShell or the Windows command shell, where a backslash is a
+ * path separator, never an escape (item 70067119).
+ */
 function splitShellCommandSegments(cmdLine) {
   const s = String(cmdLine || '')
   const segments = []
   let current = []
   let token = ''
+  let started = false
   let inSingle = false
   let inDouble = false
-  let escaped = false
 
   const pushToken = () => {
-    if (token.length > 0) {
+    if (started) {
       current.push(token)
       token = ''
+      started = false
     }
   }
   const pushSegment = () => {
@@ -633,22 +645,19 @@ function splitShellCommandSegments(cmdLine) {
       current = []
     }
   }
+  const windowsPathSoFar = () => /^[A-Za-z]:$/.test(token) || /^[A-Za-z]:\\/.test(token) || token.startsWith('\\\\')
 
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]
-    if (escaped) {
-      token += ch
-      escaped = false
-      continue
-    }
     if (inSingle) {
       if (ch === "'") inSingle = false
       else token += ch
       continue
     }
     if (inDouble) {
-      if (ch === '\\' && i + 1 < s.length) {
-        escaped = true
+      if (ch === '\\' && i + 1 < s.length && '$`"\\\n'.includes(s[i + 1])) {
+        token += s[i + 1]
+        i++
       } else if (ch === '"') {
         inDouble = false
       } else {
@@ -657,18 +666,28 @@ function splitShellCommandSegments(cmdLine) {
       continue
     }
     if (ch === '\\' && i + 1 < s.length) {
-      escaped = true
+      const next = s[i + 1]
+      if (windowsPathSoFar() || (next === '\\' && !started)) {
+        token += ch
+        started = true
+        continue
+      }
+      token += next
+      started = true
+      i++
       continue
     }
     if (ch === "'") {
       inSingle = true
+      started = true
       continue
     }
     if (ch === '"') {
       inDouble = true
+      started = true
       continue
     }
-    if (ch === '#' && token.length === 0) {
+    if (ch === '#' && !started) {
       while (i < s.length && s[i] !== '\n') i++
       pushSegment()
       continue
@@ -687,103 +706,233 @@ function splitShellCommandSegments(cmdLine) {
       continue
     }
     token += ch
+    started = true
   }
   pushSegment()
   return segments
 }
 
-function scriptBasename(rawToken) {
-  const cleaned = String(rawToken || '').trim().replace(/^['"]+|['"]+$/g, '')
-  if (!cleaned) return ''
-  const normalized = cleaned.replace(/\\/g, '/')
-  const parts = normalized.split('/')
+/** This plugin's own scripts folder: the folder this module is in. */
+export const PLUGIN_SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+const isWindowsPath = (p) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
+
+/** A path made absolute and canonical, so two spellings of one file compare equal. */
+function canonicalPath(p, cwd) {
+  if (isWindowsPath(p) || (cwd && isWindowsPath(cwd))) {
+    return path.win32.resolve(cwd && isWindowsPath(cwd) ? cwd : 'C:\\', p).toLowerCase()
+  }
+  const resolved = path.resolve(cwd || process.cwd(), p)
+  try {
+    return fs.realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+/** Whether `file` (already canonical) is a file directly inside `dir`. */
+function isInsideDir(file, dir) {
+  if (isWindowsPath(file) || isWindowsPath(dir)) {
+    return path.win32.dirname(file) === path.win32.resolve(dir).toLowerCase()
+  }
+  return path.dirname(file) === canonicalPath(dir)
+}
+
+function baseName(p) {
+  const parts = String(p || '').split(/[\\/]/)
   return parts[parts.length - 1] || ''
 }
 
-function segmentInvokesPlumbingScript(rawTokens, scriptSet, { allowMcpCallVerbs = false } = {}) {
-  const queue = [{ tokens: rawTokens, sourceLength: Infinity }]
-  while (queue.length > 0) {
-    const { tokens, sourceLength } = queue.shift()
-    if (!Array.isArray(tokens) || tokens.length === 0) continue
-    let i = 0
-    while (i < tokens.length) {
-      const tok = tokens[i]
-      if (tok === '(' || tok === '{' || tok === '!') {
-        i++
+/**
+ * Expand the variables a command uses for a path: `~`, `$HOME`/`${HOME}`,
+ * `%USERPROFILE%`/`$env:USERPROFILE`, and any variable the same command line
+ * assigned earlier (the plugin's own commands set `PLUGIN_DIR` that way, with a
+ * fallback). Returns every value it could stand for; an expansion that cannot be
+ * worked out (an unknown variable) yields nothing, never a guess.
+ */
+function expandPathToken(token, vars) {
+  let values = [String(token)]
+  if (values[0].startsWith('~/') || values[0] === '~') {
+    const home = vars.get('HOME')?.[0]
+    if (!home) return []
+    values = [home + values[0].slice(1)]
+  }
+  const pattern = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$env:([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%/
+  for (;;) {
+    const next = []
+    let expanded = false
+    for (const value of values) {
+      const m = pattern.exec(value)
+      if (!m) {
+        next.push(value)
         continue
       }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-        i++
-        continue
+      expanded = true
+      const name = m[1] || m[2] || m[3] || m[4]
+      const options = vars.get(name) ?? vars.get(name.toUpperCase()) ?? []
+      for (const option of options) {
+        // A variable's own value cannot name itself again, so expansion ends.
+        if (option.includes(m[0])) continue
+        next.push(value.slice(0, m.index) + option + value.slice(m.index + m[0].length))
       }
-      const base = scriptBasename(tok)
-      if (base === 'env' || base === 'nohup' || base === 'exec') {
-        i++
-        while (i < tokens.length && (tokens[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) {
-          i++
-        }
-        continue
-      }
-      break
     }
-    if (i >= tokens.length) continue
+    values = next
+    if (!expanded) return values
+  }
+}
 
-    const cmd = tokens[i]
-    const cmdBase = scriptBasename(cmd).toLowerCase()
+const TIMEOUT_VALUE_FLAGS = new Set(['-s', '--signal', '-k', '--kill-after'])
+const NICE_VALUE_FLAGS = new Set(['-n', '--adjustment'])
 
-    // Unwrap nested `sh -c "..."` / `bash -c "..."` / `zsh -c "..."` wrappers.
-    // Every unwrapped command string is strictly shorter than its enclosing
-    // wrapper, guaranteeing termination without an arbitrary nesting cap.
-    if (cmdBase === 'sh' || cmdBase === 'bash' || cmdBase === 'zsh') {
-      for (let j = i + 1; j < tokens.length - 1; j++) {
-        if (tokens[j] === '-c' || /^-[a-z]*c[a-z]*$/.test(tokens[j])) {
-          const inner = String(tokens[j + 1] || '')
-          if (inner.length < sourceLength) {
-            for (const seg of splitShellCommandSegments(inner)) {
-              queue.push({ tokens: seg, sourceLength: inner.length })
-            }
-          }
-          break
-        }
-      }
+/**
+ * The command a simple command really runs, past the wrappers that only change
+ * how it runs: variable assignments, `env`, `nohup`, `exec`, `command`,
+ * `timeout [options] DURATION`, `nice [options]`, and PowerShell's call operator
+ * `&`. Returns the index of the command token, or tokens.length for none.
+ */
+function commandIndex(tokens) {
+  let i = 0
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (tok === '(' || tok === '{' || tok === '!' || tok === '&') {
+      i++
       continue
     }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      i++
+      continue
+    }
+    const base = baseName(tok).toLowerCase()
+    if (base === 'env' || base === 'nohup' || base === 'exec' || base === 'command') {
+      i++
+      while (i < tokens.length && (tokens[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++
+      continue
+    }
+    if (base === 'timeout') {
+      i++
+      while (i < tokens.length && tokens[i].startsWith('-')) i += TIMEOUT_VALUE_FLAGS.has(tokens[i]) ? 2 : 1
+      i++ // the duration
+      continue
+    }
+    if (base === 'nice') {
+      i++
+      while (i < tokens.length && tokens[i].startsWith('-')) i += NICE_VALUE_FLAGS.has(tokens[i]) ? 2 : 1
+      continue
+    }
+    break
+  }
+  return i
+}
 
-    // Direct execution of a plumbing script at command position (e.g. `./scripts/devspec-remote-poll.mjs`).
-    if (scriptSet.has(scriptBasename(cmd))) return true
+/** Where a `node` invocation's script argument is, or -1 when it runs no script file. */
+function nodeScriptIndex(tokens, i) {
+  let j = i + 1
+  while (j < tokens.length) {
+    const arg = tokens[j]
+    if (arg === '--') return j + 1 < tokens.length ? j + 1 : -1
+    if (NODE_NON_EXEC_FLAGS.has(arg) || arg.startsWith('--test-')) return -1
+    if (NODE_VALUE_FLAGS.has(arg)) {
+      j += 2
+      continue
+    }
+    if (arg.startsWith('-')) {
+      j++
+      continue
+    }
+    return j
+  }
+  return -1
+}
 
-    // Node invocation (`node ... <script>`). Never match `node --test`, `node -e`, `node --check`, etc.
-    if (cmdBase === 'node' || cmdBase === 'node.exe') {
-      let j = i + 1
-      while (j < tokens.length) {
-        const arg = tokens[j]
-        if (arg === '--') {
-          j++
-          break
-        }
-        if (NODE_NON_EXEC_FLAGS.has(arg) || arg.startsWith('--test-')) {
-          j = tokens.length
-          break
-        }
-        if (NODE_VALUE_FLAGS.has(arg)) {
-          j += 2
-          continue
-        }
-        if (arg.startsWith('-')) {
-          j++
-          continue
-        }
-        break
+/**
+ * Whether one of these simple commands runs a script that is one of `scriptSet`
+ * AND sits in this plugin's own scripts folder, resolved to a full path (item
+ * 70067119). A script of the same name anywhere else, such as another DevSpec
+ * plugin's checkout, is real work, and so is a name that only appears as text (an
+ * argument, a here-document, a commit message).
+ *
+ * Wrappers are seen through: the shell ones (`sh|bash|zsh -c`), `timeout`, `nice`,
+ * `env`, `nohup`, PowerShell (`pwsh|powershell -File|-Command`) and the Windows
+ * command shell (`cmd /c`). Every unwrapped command string is strictly shorter
+ * than its wrapper, so nesting ends without a depth cap. `cd DIR` changes the
+ * folder later relative paths resolve against, and assignments are remembered for
+ * the variables later paths use.
+ */
+function invokesPlumbingScript(cmdLine, scriptSet, { allowMcpCallVerbs = false, cwd = null, scriptsDir = PLUGIN_SCRIPTS_DIR, env = process.env } = {}) {
+  const home = env.HOME || env.USERPROFILE || os.homedir()
+  const queue = [{ text: String(cmdLine || ''), cwd: cwd || null, vars: new Map([['HOME', [home]], ['USERPROFILE', [env.USERPROFILE || home]]]) }]
+  while (queue.length > 0) {
+    const job = queue.shift()
+    let here = job.cwd
+    const vars = new Map(job.vars)
+    for (const tokens of splitShellCommandSegments(job.text)) {
+      // Assignments, including `X=… cmd` and a bare `X=…` statement.
+      for (const tok of tokens) {
+        const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(tok)
+        if (!m) break
+        const values = expandPathToken(m[2], vars)
+        vars.set(m[1], [...new Set([...(vars.get(m[1]) ?? []), ...values])])
       }
-      if (j >= tokens.length) continue
-      const targetBase = scriptBasename(tokens[j])
-      if (scriptSet.has(targetBase)) return true
-      if (allowMcpCallVerbs && targetBase === 'mcp-call.mjs') {
-        for (let k = j + 1; k < tokens.length; k++) {
-          const arg = tokens[k]
-          if (arg.startsWith('-')) continue
-          if (MCP_PLUMBING_VERBS.has(arg)) return true
-          break
+      const i = commandIndex(tokens)
+      if (i >= tokens.length) continue
+      const cmd = tokens[i]
+      const cmdBase = baseName(cmd).toLowerCase().replace(/\.exe$/, '')
+
+      if (cmdBase === 'cd' && tokens[i + 1]) {
+        const target = expandPathToken(tokens[i + 1], vars)[0]
+        if (target) here = canonicalPath(target, here)
+        continue
+      }
+
+      const nested = (text) => {
+        if (typeof text === 'string' && text.length < job.text.length) queue.push({ text, cwd: here, vars })
+      }
+      if (cmdBase === 'sh' || cmdBase === 'bash' || cmdBase === 'zsh') {
+        for (let j = i + 1; j < tokens.length - 1; j++) {
+          if (tokens[j] === '-c' || /^-[a-z]*c[a-z]*$/.test(tokens[j])) {
+            nested(tokens[j + 1])
+            break
+          }
+        }
+        continue
+      }
+      if (cmdBase === 'pwsh' || cmdBase === 'powershell') {
+        for (let j = i + 1; j < tokens.length; j++) {
+          const flag = tokens[j].toLowerCase()
+          if (flag === '-file' || flag === '-f') {
+            // The script file itself, run by PowerShell: never one of ours (.mjs).
+            break
+          }
+          if (flag === '-command' || flag === '-c') {
+            nested(tokens.slice(j + 1).join(' '))
+            break
+          }
+        }
+        continue
+      }
+      if (cmdBase === 'cmd') {
+        const at = tokens.findIndex((t, k) => k > i && /^\/[ck]$/i.test(t))
+        if (at >= 0) nested(tokens.slice(at + 1).join(' '))
+        continue
+      }
+
+      const inOurScripts = (token) =>
+        expandPathToken(token, vars).some((p) => isInsideDir(canonicalPath(p, here), scriptsDir))
+      const ours = (token) => scriptSet.has(baseName(token)) && inOurScripts(token)
+      // Direct execution of a plumbing script (`./scripts/devspec-remote-poll.mjs`).
+      if (ours(cmd)) return true
+      // `node [flags] <script>`, never `node --test`, `node -e`, `node --check`.
+      if (cmdBase === 'node') {
+        const j = nodeScriptIndex(tokens, i)
+        if (j < 0) continue
+        if (ours(tokens[j])) return true
+        // This plugin's own mcp-call.mjs sending a status or reply verb.
+        if (allowMcpCallVerbs && baseName(tokens[j]) === 'mcp-call.mjs' && inOurScripts(tokens[j])) {
+          for (let k = j + 1; k < tokens.length; k++) {
+            if (tokens[k].startsWith('-')) continue
+            if (MCP_PLUMBING_VERBS.has(tokens[k])) return true
+            break
+          }
         }
       }
     }
@@ -792,31 +941,33 @@ function segmentInvokesPlumbingScript(rawTokens, scriptSet, { allowMcpCallVerbs 
 }
 
 /**
- * True only when `cmdLine` actually invokes one of the plugin's background
- * remote-control scripts (wait, listen, poll) at command position — never when
- * those filenames merely appear as arguments in git, test, grep, or commit text
- * (item 85ced7c4).
+ * True only when `cmdLine` actually runs one of the plugin's background
+ * remote-control scripts (wait, listen, poll) from this plugin's own scripts
+ * folder (items 85ced7c4, 70067119). `cwd` is where the command runs, for
+ * relative paths.
  */
-export function isRemotePlumbingBackgroundCommand(cmdLine) {
-  return splitShellCommandSegments(cmdLine).some((seg) =>
-    segmentInvokesPlumbingScript(seg, BACKGROUND_PLUMBING_SCRIPTS),
-  )
+export function isRemotePlumbingBackgroundCommand(cmdLine, options = {}) {
+  return invokesPlumbingScript(cmdLine, BACKGROUND_PLUMBING_SCRIPTS, options)
 }
 
 /**
- * True only when `cmdLine` actually invokes one of the plugin's remote-control
- * helper scripts (or `mcp-call.mjs` for status/reply plumbing verbs) at command
- * position (item 85ced7c4).
+ * True only when `cmdLine` actually runs one of the plugin's remote-control
+ * helper scripts (or its `mcp-call.mjs` for status/reply plumbing verbs) from this
+ * plugin's own scripts folder (items 85ced7c4, 70067119).
  */
-export function isRemotePlumbingShellCommand(cmdLine) {
-  return splitShellCommandSegments(cmdLine).some((seg) =>
-    segmentInvokesPlumbingScript(seg, TOOL_PLUMBING_SCRIPTS, { allowMcpCallVerbs: true }),
-  )
+export function isRemotePlumbingShellCommand(cmdLine, options = {}) {
+  return invokesPlumbingScript(cmdLine, TOOL_PLUMBING_SCRIPTS, { ...options, allowMcpCallVerbs: true })
+}
+
+/** The folder a tool call's command runs in, when it says. */
+export function toolCommandCwd(toolInput) {
+  const cwd = toolInput?.Cwd ?? toolInput?.cwd
+  return typeof cwd === 'string' && cwd ? cwd : null
 }
 
 export function isDevSpecListener(toolInput) {
   const cmd = String(toolInput?.command || toolInput?.CommandLine || '')
-  return isRemotePlumbingBackgroundCommand(cmd)
+  return isRemotePlumbingBackgroundCommand(cmd, { cwd: toolCommandCwd(toolInput) })
 }
 
 /**
