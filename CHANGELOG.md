@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.14
+
+- **Dependency updates follow DevSpec's current rules.** When your agent handles a dependency update, including a Dependabot or Renovate pull request, a check after it goes live, or an update held back, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.
+- The dependency review and inventory tool shapes now include every field DevSpec currently accepts.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.13
 
 Related rooms appear once in the room file with their optional match reason. Unreadable reference data no longer blocks a room message.
