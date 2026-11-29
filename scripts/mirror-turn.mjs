@@ -1077,6 +1077,8 @@ export function pendingParentResumeHint(
     }
   }
 
+  if (isForTheRecordOnlyPause(marker)) return { ephemeralMessage: FOR_THE_RECORD_PAUSE_HINT }
+
   return {
     ephemeralMessage: [
       'Your parked room task has background work that finished while this DevSpec notice pause is open.',
@@ -1102,19 +1104,31 @@ export function isForTheRecordOnlyPause(marker) {
 
 /**
  * Hand the parked room task back by itself when its pause held only for-the-record
- * notices (item ceefb671). Until now this waited for the model to run
- * `devspec-serve-request.mjs resume`, suggested only by a PreInvocation hint, so a
- * model that never ran it left the room task parked: its steps kept out of
- * Activity and its answer never posted.
+ * notices, on the agent's first move for that task (item ceefb671, Ali Price's
+ * choice in room 395cb2db, option 1). Until now this waited for the model to run
+ * `devspec-serve-request.mjs resume`, so a model that never ran it left the room
+ * task parked: its steps kept out of Activity and its answer unposted.
  *
- * The moment is the one the hint marked: the room task's own background work has
- * finished and Antigravity is handing that result to the model, so what the model
- * does next is the room task's work. Everything up to now, the notice handling
- * included, stays out of the room task's Activity and reply (restoreHeldParentIfResumed
- * excludes the whole pause). Every other gate still applies there: a helper started
- * during the pause still running, a pending tell_person, or a refused notice reply
- * keeps the task parked. Returns what restoreHeldParentIfResumed returned, or
- * `{ restored: false }` for a pause that is not for-the-record only.
+ * WHEN, and why not sooner. The plugin cannot tell when the agent is done with a
+ * notice: a for-the-record notice can still mean real work, such as fixing a broken
+ * build. Handing the task back the moment its background work finished would file
+ * any notice work after that under the room task and name the wrong current work
+ * (decisions 3839fbf6, 6459a009). So it happens only on a move that can only be the
+ * room task's, with no timing guess:
+ *   - a room message that is not a notice reply (a for-the-record notice is never
+ *     answered in the room, so such a message answers the room task), seen by
+ *     PreToolUse before it is sent (devspec-tool-input.mjs);
+ *   - the agent saying a DevSpec change serves the room task's request
+ *     (`serve --message-id|--request-id`, devspec-serve-request.mjs).
+ * Everything before that move, notice work included, stays excluded from the room
+ * task's Activity and reply. The price is that the room task's own steps between its
+ * work finishing and that move are excluded too.
+ *
+ * Every other gate still applies (restoreHeldParentIfResumed): the parked task's own
+ * background work must have finished, and a helper started during the pause still
+ * running, a pending tell_person, or a refused notice reply keeps it parked. Returns
+ * what restoreHeldParentIfResumed returned, or `{ restored: false }` for a pause that
+ * is not for-the-record only.
  */
 export function autoResumeForTheRecordPause(
   connectionId,
@@ -1134,17 +1148,45 @@ export function autoResumeForTheRecordPause(
   })
 }
 
-/** What PreInvocation tells the model after handing its room task back by itself. */
-export const AUTO_RESUMED_MESSAGE = [
-  'Your parked room task is back: the background work it was waiting on has finished, and the DevSpec notice that arrived meanwhile was only for the record, so it needs nothing from you.',
-  'Carry on with the room task. What you do from here appears in its Activity, and its answer goes to the room as usual.',
+/**
+ * What PreInvocation tells the model when its parked room task's work has finished
+ * during a for-the-record pause: nothing to run, and what brings the task back.
+ */
+export const FOR_THE_RECORD_PAUSE_HINT = [
+  'Your parked room task has background work that finished while a DevSpec notice was being handled. The notice is only for the record: it needs no reply.',
+  'Finish any work the notice needs first; until then, everything you do stays out of the room task\'s Activity.',
+  'Nothing to run: the room task comes back by itself as soon as you post its answer in the room, or say a DevSpec change is for its room message (serve --message-id).',
 ].join('\n')
 
 /**
- * PreInvocation helper. A pause of only for-the-record notices whose parked room
- * task's work has finished is handed back here, by the plugin, and the model is told
- * so (item ceefb671). Any other pause gets the explicit resume step as an ephemeral
- * message when it is ready for it (rules/AGENTS.md says when to run it).
+ * Restore the parked room task on the agent's first move for it (item ceefb671): a
+ * room message that is not a notice reply, or a DevSpec change it says serves the
+ * room task. Works out which parked work has finished from the transcript, then
+ * calls autoResumeForTheRecordPause. Never throws.
+ */
+export function resumeOnRoomTaskMove(connectionId, { dir = CONNECTIONS_DIR, conversationId = null, transcriptPath = null, now = Date.now() } = {}) {
+  try {
+    const marker = readTurnMarker(connectionId, dir)
+    if (!marker?.heldParent || marker.otherWake || !isForTheRecordOnlyPause(marker)) return { restored: false }
+    let state = null
+    try {
+      state = JSON.parse(fs.readFileSync(path.join(dir, `${connectionId}.json`), 'utf8'))
+    } catch {
+      state = null
+    }
+    const convId = conversationId || state?.local_id || null
+    const transcript = transcriptPath || state?.transcript_path || null
+    const reconciled = transcript ? reconcileCompletedOwnedWork(connectionId, marker, transcript, dir, { conversationId: convId }) : null
+    return autoResumeForTheRecordPause(connectionId, marker, { dir, reconciled, conversationId: convId, now })
+  } catch {
+    return { restored: false }
+  }
+}
+
+/**
+ * PreInvocation helper: the explicit resume step, or for a for-the-record pause what
+ * brings the task back by itself, as an ephemeral message once the parked room
+ * task's work has finished (rules/AGENTS.md says the same).
  */
 export function pendingParentResumeForHook(
   raw,
@@ -1168,13 +1210,6 @@ export function pendingParentResumeForHook(
       conversationId: effectiveConvId,
     })
     const latestStep = extractLatestTranscriptStep(effectiveTranscriptPath)
-    const auto = autoResumeForTheRecordPause(connectionId, marker, {
-      dir,
-      reconciled,
-      latestStep,
-      conversationId: effectiveConvId,
-    })
-    if (auto.restored) return { ephemeralMessage: AUTO_RESUMED_MESSAGE }
     return pendingParentResumeHint(connectionId, marker, {
       dir,
       reconciled,

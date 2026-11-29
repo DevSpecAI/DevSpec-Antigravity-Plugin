@@ -19,6 +19,7 @@ import {
   readTurnMarker,
   reconcileCompletedOwnedWork,
   restoreHeldParentIfResumed,
+  resumeOnRoomTaskMove,
 } from './mirror-turn.mjs'
 import { readStateFile } from './remote-control-state.mjs'
 import {
@@ -138,6 +139,24 @@ export function resumeParentMain(
   }
 }
 
+/**
+ * `serve`, plus the hand-back it implies (item ceefb671): saying a change serves a
+ * room request (`--message-id` / `--request-id`) while a for-the-record pause holds
+ * that room task is the agent's first move for it, so the task comes back now.
+ */
+export function serveAndResumeMain(argv, options = {}) {
+  const result = serveMain(argv, options)
+  if (!result.ok || !(argv.includes('--message-id') || argv.includes('--request-id'))) return result
+  const at = argv.indexOf('--connection-id')
+  const connectionId = at >= 0 ? argv[at + 1] : null
+  if (!UUID.test(connectionId ?? '')) return result
+  const resumed = resumeOnRoomTaskMove(connectionId, {
+    ...(options.dir ? { dir: options.dir } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  })
+  return resumed.restored ? { ...result, resumed: true } : result
+}
+
 export {
   appendRequestEvent,
   describeCarried,
@@ -152,7 +171,7 @@ export {
 const isMain = isEntryPoint(import.meta.url)
 if (isMain) {
   const argv = process.argv.slice(2)
-  const result = argv[0] === 'resume' ? resumeParentMain(argv) : serveMain(argv)
+  const result = argv[0] === 'resume' ? resumeParentMain(argv) : serveAndResumeMain(argv)
   process.stdout.write(`${JSON.stringify(result)}\n`)
   process.exit(result.ok ? 0 : 1)
 }
