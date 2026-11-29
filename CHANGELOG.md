@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.16
+
+- **Dependency updates can be held back until a date.** When an update needs only the right timing, such as not before 1 January, your agent can now record it as held back with a "not before" date instead of opening a task. DevSpec marks it worth another look on that day, so it lands like any other update.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.15
 
 - **Every step of a turn reaches Activity, once, as it happens.** Posting a progress message in the room no longer ends your agent's Activity: the commands it runs afterwards, and everything up to its final answer, appear too. Each live update carries only the steps DevSpec does not have yet (or whose details changed, such as a task title learned later), so a long turn no longer resends its whole list on every tool call. When the turn ends, any steps not delivered yet are sent before the turn is closed.
