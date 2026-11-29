@@ -744,7 +744,7 @@ describe('Antigravity native hook payload & transcript handling', () => {
     }
   })
 
-  it('extracts Pi-style thinking/tool/domain/subagent trail events without command obfuscation, streams mid-turn phase:trail, and finalizes cleanly on Stop', async () => {
+  it('extracts Pi-style tool/domain/subagent trail events with shell commands summarised, streams mid-turn phase:trail, and finalizes cleanly on Stop', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pi-trail-'))
     try {
       const connId = '88888888-9999-4aaa-8bbb-cccccccccccc'
@@ -824,8 +824,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(bashEv.kind, 'tool')
       assert.equal(bashEv.name, 'bash')
       assert.equal(bashEv.status, 'ok')
-      // Command is NOT obfuscated, only the secret token is redacted
-      assert.equal(bashEv.args, 'git status --short && echo [REDACTED]')
+      // Decision 0c496777: Activity carries the program and safe subcommand, never the raw operands
+      assert.equal(bashEv.args, 'git status')
       assert.equal(bashEv.result, 'Checking git status')
 
       const domainEv = extracted.events[1]
@@ -844,7 +844,9 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(subEv.children[0].agent, 'Test Runner')
       assert.equal(subEv.children[0].status, 'running')
 
-      assert.match(extracted.markdown, /git status --short && echo \[REDACTED\]/)
+      assert.match(extracted.markdown, /git status/)
+      assert.equal(extracted.markdown.includes('--short'), false)
+      assert.equal(extracted.markdown.includes('dvs_secret123456789'), false)
 
       // Stream mid-turn trail via streamTurnTrailIfChanged
       writeTurnMarker(connId, { startedAt, remoteTurn: true, held: false }, tmpDir)
@@ -1019,7 +1021,8 @@ describe('Antigravity native hook payload & transcript handling', () => {
       assert.equal(trailPosts[0].arguments.session_id, undefined)
       assert.equal(trailPosts[0].arguments.phase, 'trail')
       assert.equal(trailPosts[0].arguments.work_trail, undefined)
-      assert.match(trailPosts[0].arguments.message, /git status --porcelain/)
+      assert.match(trailPosts[0].arguments.message, /git status/)
+      assert.equal(trailPosts[0].arguments.message.includes('--porcelain'), false)
 
       // 3. Unattached local turn (remoteTurn: false, session_id: null) never streams trail
       calls.length = 0
