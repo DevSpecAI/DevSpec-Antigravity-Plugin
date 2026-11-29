@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.29.17
+
+- **A room task interrupted by a for-the-record notice comes back by itself.** If your agent was waiting on a background command or helper for a room task when a notice arrived that was only for the record, the plugin now hands the task back as soon as the waiting work's result reaches the agent. Its steps appear in the task's Activity again and its answer goes to the room. Until now this happened only if the agent ran a resume step the plugin suggested, and an agent that didn't left the task parked. What the agent did about the notice still stays out of the task's Activity.
+- **A notice that needed a person still waits for your agent.** The task comes back once the agent has replied about the notice, or settled it quietly, and run the resume step. The agent's rules now say exactly when.
+- The 0.29.10 entry about restoring room tasks now says what it actually did.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.16
 
 - **Dependency updates can be held back until a date.** When an update needs only the right timing, such as not before 1 January, your agent can now record it as held back with a "not before" date instead of opening a task. DevSpec marks it worth another look on that day, so it lands like any other update.
@@ -35,7 +42,7 @@ Related rooms appear once in the room file with their optional match reason. Unr
 
 ## 0.29.10
 
-- **A background notification arriving while your agent is waiting on a command no longer silences the rest of your task.** If your agent was working on a room request, paused to wait on a background command or subagent, and a quiet DevSpec notification woke it in the meantime, finishing that background command mid-turn used to leave the rest of the task stuck in silent notice mode with no live progress updates. The plugin now restores your room task and active request as soon as the waiting work finishes, while keeping standalone notifications, check rulings, and automations quiet as before.
+- **A background notification arriving while your agent is waiting on a command no longer silences the rest of your task.** If your agent was working on a room request, paused to wait on a background command or subagent, and a quiet DevSpec notification woke it in the meantime, finishing that background command mid-turn used to leave the rest of the task stuck in silent notice mode with no live progress updates. From this version the plugin could hand your room task and active request back once the waiting work finished, but only when your agent ran the resume step the plugin suggested after handling the notice; an agent that skipped it left the task parked. 0.29.17 does it without that step for for-the-record notices. Standalone notifications, check rulings and automations stay quiet as before.
 - **Ordinary background commands that mention plugin script names stay tracked as active work.** Running tests, git commands, or commits whose arguments happen to mention the plugin's remote-control filenames used to be mistaken for internal connection plumbing, causing your agent to show as idle while it was still working. The plugin now excludes only commands that actually run its own remote-control scripts.
 - Update the plugin and start a new `agy` session to pick this up.
 
