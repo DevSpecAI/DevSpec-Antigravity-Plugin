@@ -31,7 +31,6 @@ import { versionedConnectionArguments } from './connection-version.mjs'
 import { launchGuard, resolveOwnConnectionId } from './launch-guard.mjs'
 import {
   currentTurnStampNoticeIds,
-  extractAntigravityTrailFromTranscript,
   isRemotePlumbingToolCall,
   parkedParentWriteAmbiguity,
   parseTranscriptPath,
@@ -410,11 +409,12 @@ export function prepareDevspecToolInput(
   //    record the explicit reply marker, stamp local-turn unbound flags when answering
   //    a local terminal prompt, stamp live mechanical telemetry (`agent_stats` and
   //    `model`) so LLM-guessed model names never override the host-reported model,
-  //    and read the turn's steps from the Antigravity transcript for the live Activity
-  //    update `runDevspecToolInput` sends just before the reply. The reply itself
+  //    and name the transcript for the live Activity update `runDevspecToolInput` sends
+  //    just before the reply with the turn's steps not delivered yet. The reply itself
   //    carries no Activity: steps reach DevSpec only as live updates, and DevSpec copies
   //    the attempt's steps onto the finished reply, so `trail_events` or `work_trail`
-  //    the model put on the reply itself are dropped.
+  //    the model put on the reply itself are dropped. A progress post ends nothing: the
+  //    steps after it go on streaming (item 69b72464).
   if (
     verb === 'post_session_message' &&
     !noticeReply &&
@@ -471,25 +471,12 @@ export function prepareDevspecToolInput(
       delete next.work_trail
       delete next.trail_events
     }
-    const tPath =
-      parseTranscriptPath(JSON.stringify(input)) ||
-      connState?.transcript_path ||
-      inferAntigravityTranscriptPath(conversationId || connState?.local_id)
-    if (targetConnId && tPath && fs.existsSync(tPath)) {
-      try {
-        const { events } = extractAntigravityTrailFromTranscript(
-          fs.readFileSync(tPath, 'utf8'),
-          {
-            sinceMs: turnMarker?.startedAt ?? null,
-            excludedRanges: turnMarker?.excludedRanges ?? [],
-            stopAtReply: true,
-            transcriptPath: tPath,
-          },
-        )
-        if (events.length > 0) replyTrail = { connectionId: targetConnId, events, connectionsDir: connDir }
-      } catch {
-        /* non-fatal */
-      }
+    if (targetConnId && turnMarker) {
+      const tPath =
+        parseTranscriptPath(JSON.stringify(input)) ||
+        connState?.transcript_path ||
+        inferAntigravityTranscriptPath(conversationId || connState?.local_id)
+      replyTrail = { connectionId: targetConnId, transcriptPath: tPath || null, connectionsDir: connDir }
     }
   }
 
@@ -543,13 +530,16 @@ export async function runDevspecToolInput(raw = '', options = {}) {
       replyTrail = trail
     },
   })
-  // The reply waits for its turn's last steps to reach DevSpec as a live Activity
-  // update (bounded by TRAIL_FLUSH_TIMEOUT_MS), and goes out whatever happens to it.
+  // The reply waits for its turn's steps not delivered yet to reach DevSpec as a live
+  // Activity update (bounded by TRAIL_FLUSH_TIMEOUT_MS), and goes out whatever happens
+  // to it.
   if (replyTrail) {
     try {
       const state = readStateFile(replyTrail.connectionId, replyTrail.connectionsDir)
-      await flushTurnTrailBeforeReply(state, replyTrail.events, {
+      await flushTurnTrailBeforeReply(state, {
         connectionsDir: replyTrail.connectionsDir,
+        transcriptPath: replyTrail.transcriptPath,
+        when: 'pre_reply',
         ...(options.call ? { call: options.call } : {}),
         ...(options.home ? { home: options.home } : {}),
         ...(options.now ? { now: options.now } : {}),

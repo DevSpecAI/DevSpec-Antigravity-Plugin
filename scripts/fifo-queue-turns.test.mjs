@@ -384,7 +384,7 @@ describe('active-turn FIFO queueing in devspec-remote-listen.mjs', () => {
 })
 
 describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-tool-input.mjs', () => {
-  it('runs check-job turns silently (no work trail, no Stop room fallback reply) and clears stale command provenance', async () => {
+  it('runs check-job turns without speaking in the room (steps reach Activity, no Stop room fallback reply) and clears stale command provenance', async () => {
     const fx = makeFixture()
     try {
       // Leave an open earlier command in `.requests.jsonl` (simulating a still-open background request).
@@ -451,7 +451,8 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
       assert.equal(stampedArgs.request_ref, undefined, 'must not stamp prior command request_ref')
       assert.equal(stampedArgs.provenance_ref, undefined, 'must not stamp prior command provenance_ref')
 
-      // 3. Tool activity + assistant reasoning in transcript streams NO trail and posts NO Stop fallback reply.
+      // 3. Tool activity in the transcript reaches Activity like any other work in a room
+      //    (item 69b72464), and Stop posts NO fallback reply.
       fs.appendFileSync(
         fx.transcriptPath,
         [
@@ -483,15 +484,21 @@ describe('dedicated check-job follow-up turns in mirror-turn.mjs and devspec-too
           return { ok: true }
         },
       })
-      assert.equal(trailRes.streamed, false)
-      assert.equal(trailRes.reason, 'check_job_turn')
-      assert.equal(trailCalls.length, 0)
+      assert.equal(trailRes.streamed, true)
+      assert.equal(trailCalls.length, 1)
+      assert.equal(trailCalls[0].arguments.phase, 'trail')
+      assert.equal('message' in trailCalls[0].arguments, false)
+      assert.deepEqual(
+        trailCalls[0].arguments.trail_events.map((e) => [e.kind, e.name, e.args]),
+        [['tool', 'read', '/repo/docs/spec.md']],
+        'the check plumbing (claim_check_job) is not a step',
+      )
 
       calls.length = 0
       const stopRes = await handleMirrorTurn('stop', hookInput, opts)
       assert.equal(stopRes.busy, false)
       assert.equal(
-        calls.filter((c) => c.name === 'post_session_message').length,
+        calls.filter((c) => c.name === 'post_session_message' && c.arguments.phase !== 'trail').length,
         0,
         'check-job-only turn never posts a fallback room command reply',
       )

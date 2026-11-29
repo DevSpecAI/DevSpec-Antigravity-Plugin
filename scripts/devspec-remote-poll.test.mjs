@@ -39,7 +39,6 @@ import {
   parseSseFrame,
   openPushChannel,
   extractAntigravityTrailFromTranscript,
-  streamTurnTrailIfChanged,
   remoteIngressNegotiationArguments,
   knownInstructionTierArguments,
   writeRoomState,
@@ -900,7 +899,7 @@ describe('SSE push channel (parseSseFrame, pushChannelUrl, nextPushReconnectDela
   })
 })
 
-describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () => {
+describe('extractAntigravityTrailFromTranscript', () => {
   const sampleTranscript = [
     JSON.stringify({
       step_index: 1,
@@ -959,105 +958,6 @@ describe('extractAntigravityTrailFromTranscript & streamTurnTrailIfChanged', () 
     assert.equal(events[1].children[0].agent, 'Plugin Architecture Researcher')
   })
 
-  it('posts debounced phase: trail updates via post_session_message only when changed', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trail-test-'))
-    const transcriptPath = path.join(tmpDir, 'transcript.jsonl')
-    fs.writeFileSync(transcriptPath, sampleTranscript, 'utf8')
-    const calls = []
-    const first = await streamTurnTrailIfChanged({
-      transcriptPath,
-      sinceMs: Date.parse('2026-10-13T22:00:01.000Z'),
-      sessionId: 'sess-12345678',
-      connectionId: ME,
-      mcpUrl: 'https://api.devspec.ai/api/mcp',
-      token: 'tok',
-      prevSignature: '',
-      callMcp: async (req) => {
-        calls.push(req)
-        return {}
-      },
-    })
-    assert.equal(first.posted, true)
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].name, 'post_session_message')
-    assert.equal(calls[0].arguments.phase, 'trail')
-    assert.equal(calls[0].arguments.connection_id, ME)
-    assert.equal(calls[0].arguments.trail_events.length, 2)
-    assert.equal('message' in calls[0].arguments, false, 'a trail update carries no text copy')
-    assert.equal('work_trail' in calls[0].arguments, false)
-    assert.equal('markdown' in first, false)
-
-    // Calling again with the same signature does not re-post
-    const second = await streamTurnTrailIfChanged({
-      transcriptPath,
-      sinceMs: Date.parse('2026-10-13T22:00:01.000Z'),
-      sessionId: 'sess-12345678',
-      connectionId: ME,
-      mcpUrl: 'https://api.devspec.ai/api/mcp',
-      token: 'tok',
-      prevSignature: first.signature,
-      callMcp: async (req) => {
-        calls.push(req)
-        return {}
-      },
-    })
-    assert.equal(second.posted, false)
-    assert.equal(calls.length, 1)
-
-    // Once post_session_message and devspec-remote-wait.mjs run at the end of the turn,
-    // streamTurnTrailIfChanged must skip posting a trailing phase:'trail' update (which
-    // would otherwise create an empty "No response" bubble on the server).
-    const postReplyLines = [
-      ...sampleTranscript.trim().split('\n'),
-      JSON.stringify({
-        step_index: 5,
-        type: 'PLANNER_RESPONSE',
-        created_at: '2026-10-13T22:00:08.000Z',
-        tool_calls: [
-          {
-            id: 'tc-4',
-            name: 'run_command',
-            args: {
-              CommandLine: 'node -e "mcpToolsCall({ name: \'post_session_message\', arguments: { content: \'Done\' } })"',
-            },
-          },
-        ],
-      }),
-      JSON.stringify({
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        created_at: '2026-10-13T22:00:09.000Z',
-        thinking: 'Now re-arm the remote wait listener.',
-        tool_calls: [
-          {
-            id: 'tc-5',
-            name: 'run_command',
-            args: {
-              CommandLine: 'node scripts/devspec-remote-wait.mjs --connection-id ' + ME + ' --pending',
-            },
-          },
-        ],
-      }),
-    ]
-    fs.writeFileSync(transcriptPath, postReplyLines.join('\n') + '\n', 'utf8')
-    const afterReply = await streamTurnTrailIfChanged({
-      transcriptPath,
-      sinceMs: Date.parse('2026-10-13T22:00:01.000Z'),
-      sessionId: 'sess-12345678',
-      connectionId: ME,
-      mcpUrl: 'https://api.devspec.ai/api/mcp',
-      token: 'tok',
-      prevSignature: first.signature,
-      callMcp: async (req) => {
-        calls.push(req)
-        return {}
-      },
-    })
-    assert.equal(afterReply.posted, false)
-    assert.equal(afterReply.skipped, 'reply_already_posted')
-    assert.equal(calls.length, 1)
-    fs.rmSync(tmpDir, { recursive: true, force: true })
-  })
 })
 
 describe('session-start auto-connect, cached instruction tiers, and sidecar wake delivery', () => {

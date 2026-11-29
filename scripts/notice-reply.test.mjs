@@ -201,7 +201,7 @@ describe('a turn woken only by notices', () => {
     }
   })
 
-  it('streams no trail on a standalone notice turn', async () => {
+  it('sends a standalone notice turn\'s steps to Activity while in a room (item 69b72464)', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, noticeEntry(NOTICE_A), fx.connDir)
@@ -225,9 +225,18 @@ describe('a turn woken only by notices', () => {
           return { ok: true }
         },
       })
-      assert.equal(res.streamed, false)
-      assert.equal(res.reason, 'notice_turn')
-      assert.equal(calls.length, 0)
+      assert.equal(res.streamed, true)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].arguments.phase, 'trail')
+      assert.equal(calls[0].arguments.session_id, SESS_ID)
+      assert.equal('message' in calls[0].arguments, false, 'steps, never words in the room')
+      assert.deepEqual(
+        calls[0].arguments.trail_events.map((e) => [e.name, e.args]),
+        [
+          ['read', '/tmp/a.md'],
+          ['read', '/repo/src/index.ts'],
+        ],
+      )
     } finally {
       fx.cleanup()
     }
@@ -247,7 +256,7 @@ describe('a turn woken only by notices', () => {
             return { ok: true }
           },
         })
-        return calls.filter((c) => c.name === 'post_session_message')
+        return calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail')
       }
       fs.appendFileSync(
         fx.transcriptPath,
@@ -443,6 +452,7 @@ function mixedEntry(needsId, recordId) {
   return entry
 }
 
+/** What Stop says in the room. Its live Activity update (phase trail) carries steps, not speech. */
 async function stopCalls(fx, hookInput = {}) {
   const calls = []
   await handleMirrorTurn('stop', JSON.stringify({ conversationId: CONV_ID, transcriptPath: fx.transcriptPath, ...hookInput }), {
@@ -454,7 +464,7 @@ async function stopCalls(fx, hookInput = {}) {
       return { ok: true }
     },
   })
-  return calls.filter((c) => c.name === 'post_session_message')
+  return calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail')
 }
 
 function lastWords(fx, content) {
@@ -536,7 +546,7 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
     }
   })
 
-  it('ends a turn woken only by for-the-record notices with nothing in the room, and no trail during it', async () => {
+  it('ends a turn woken only by for-the-record notices with nothing said in the room, its steps going to Activity', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, labelled('for_the_record', NOTICE_A, NOTICE_B), fx.connDir)
@@ -561,9 +571,10 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
           return { ok: true }
         },
       })
-      assert.equal(trail.streamed, false)
-      assert.equal(trail.reason, 'notice_turn')
-      assert.equal(trailCalls.length, 0)
+      assert.equal(trail.streamed, true)
+      assert.equal(trailCalls.length, 1)
+      assert.equal(trailCalls[0].arguments.phase, 'trail')
+      assert.equal('message' in trailCalls[0].arguments, false)
 
       lastWords(fx, 'Linked the commit to the task.')
       assert.deepEqual(await stopCalls(fx), [], 'no reply, no answer')

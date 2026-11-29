@@ -57,14 +57,10 @@ import {
 } from './interaction-events.mjs'
 import { mcpToolsCall } from './mcp-call.mjs'
 import {
-  explicitReplyMarkerPath,
   extractAntigravityTrailFromTranscript,
-  extractThrownTrailRefusal,
   isRemotePlumbingToolCall,
   isSessionReplyToolCall,
-  parseTrailPostOutcome,
   readOwnedLines,
-  summarizeThinkingText,
   writeTurnMarker as writeTurnMarkerWithExtra,
 } from './mirror-turn.mjs'
 import {
@@ -1861,98 +1857,9 @@ export function openPushChannel({
 // Antigravity transcript.jsonl Trail Extraction (structured `trail_events` only)
 // ---------------------------------------------------------------------------
 
-export {
-  extractAntigravityTrailFromTranscript,
-  isRemotePlumbingToolCall,
-  isSessionReplyToolCall,
-  summarizeThinkingText,
-}
-
-/**
- * Helper retained for unit tests (`devspec-remote-poll.test.mjs`).
- * NOTE: Not called inside the 2s poller loop so that turns that end without an
- * explicit `post_session_message` never leave an empty `phase: 'trail'` streaming
- * row on the server that gets sealed as `"No response"`. Instead, the hooks send the
- * turn's steps as live updates (mirror-turn.mjs, including one just before a reply),
- * and replies carry none. A trail update carries only the structured `trail_events`
- * Activity is built from, never a `message` text copy of the list.
- */
-export async function streamTurnTrailIfChanged({
-  transcriptPath,
-  sinceMs = null,
-  sessionId,
-  connectionId,
-  mcpUrl,
-  token,
-  prevSignature = '',
-  callMcp = mcpToolsCall,
-} = {}) {
-  if (!transcriptPath || !sessionId || !connectionId || !fs.existsSync(transcriptPath)) {
-    return { posted: false, signature: prevSignature, events: [] }
-  }
-  if (fs.existsSync(explicitReplyMarkerPath(connectionId))) {
-    return {
-      posted: false,
-      skipped: 'reply_already_posted',
-      signature: prevSignature,
-      events: [],
-    }
-  }
-  let raw = ''
-  try {
-    raw = fs.readFileSync(transcriptPath, 'utf8')
-  } catch {
-    return { posted: false, signature: prevSignature, events: [] }
-  }
-  const { events, signature, replyPosted } = extractAntigravityTrailFromTranscript(raw, {
-    sinceMs,
-  })
-  if (replyPosted) {
-    return {
-      posted: false,
-      skipped: 'reply_already_posted',
-      signature: prevSignature,
-      events,
-    }
-  }
-  if (events.length === 0 || signature === prevSignature) {
-    return { posted: false, signature: prevSignature, events }
-  }
-  let res
-  try {
-    res = await callMcp({
-      mcpUrl,
-      token,
-      name: 'post_session_message',
-      arguments: {
-        session_id: sessionId,
-        connection_id: connectionId,
-        phase: 'trail',
-        trail_events: events,
-      },
-      timeoutMs: TURN_ACTIVITY_REQUEST_TIMEOUT_MS,
-    })
-  } catch (err) {
-    return {
-      posted: false,
-      reason: 'server_refused',
-      refusal: extractThrownTrailRefusal(err, [token]),
-      signature: prevSignature,
-      events,
-    }
-  }
-  const outcome = parseTrailPostOutcome(res, [token])
-  if (!outcome.ok) {
-    return {
-      posted: false,
-      reason: outcome.reason,
-      refusal: outcome.refusal,
-      signature: prevSignature,
-      events,
-    }
-  }
-  return { posted: true, signature, events }
-}
+// The poller sends no Activity itself: the turn hooks send each step as it happens
+// (`streamTurnTrailIfChanged` in mirror-turn.mjs). Re-exported for the poller's tests.
+export { extractAntigravityTrailFromTranscript, isRemotePlumbingToolCall, isSessionReplyToolCall }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))

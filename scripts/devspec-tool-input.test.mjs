@@ -255,9 +255,10 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
     }
   })
 
-  it('strips trail_events and work_trail the model put on an explicit reply itself, and hands the turn steps to the pre-reply flush instead', () => {
+  it('strips trail_events and work_trail the model put on an explicit reply itself, and hands the turn to the pre-reply flush instead', () => {
     const fx = makeFixture()
     try {
+      writeTurnMarker(CONN_ID, { startedAt: Date.parse('2026-11-28T10:00:00.000Z'), remoteTurn: true }, fx.connDir)
       const handed = []
       const transcriptPath = path.join(fx.home, 'transcript.jsonl')
       fs.writeFileSync(
@@ -297,11 +298,8 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
       assert.equal(sent.complete_turn, true)
       assert.equal(handed.length, 1)
       assert.equal(handed[0].connectionId, CONN_ID)
-      assert.deepEqual(
-        handed[0].events.map((e) => [e.kind, e.name, e.args]),
-        [['tool', 'read', '/tmp/room.json']],
-        'the pre-reply flush gets the steps from the transcript, never the model-made list',
-      )
+      assert.equal(handed[0].transcriptPath, transcriptPath, 'the pre-reply flush reads the steps from the transcript')
+      assert.equal('events' in handed[0], false, 'never the model-made list')
     } finally {
       fx.cleanup()
     }
