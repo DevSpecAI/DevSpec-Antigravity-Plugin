@@ -14,6 +14,7 @@
  *    when unpresented room messages arrived during tool execution.
  */
 
+import { noteDevspecWrite } from './activity-details.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -160,6 +161,9 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
         ? toolInput.connection_id
         : null
   const devspecTargetConnId = connectionId || explicitTargetConnId
+  // A DevSpec write settles a notice taken in the middle of other work, for the
+  // status line's activity label (item 1123277f).
+  if (devspecTargetConnId && devspecVerb) noteDevspecWrite(devspecTargetConnId, devspecVerb, connectionsDir, now)
   const effectiveTranscriptPathForCheck = parseTranscriptPath(raw) || state?.transcript_path || null
   if (connectionId && devspecVerb === 'post_session_message' && noticeReply) {
     try {

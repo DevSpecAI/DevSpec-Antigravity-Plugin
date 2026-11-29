@@ -32,7 +32,9 @@ import { readConversationProject } from './conversation-project.mjs'
 import { findProjectPin, gitRemoteOrigin } from './devspec-scope.mjs'
 import { resolveOwnConnectionId } from './launch-guard.mjs'
 import { mcpToolsCall } from './mcp-call.mjs'
-import { resolveHookConversationId } from './mirror-turn.mjs'
+import { isTurnMarkerActive, readTurnMarker, resolveHookConversationId } from './mirror-turn.mjs'
+import { readActivityDetails } from './activity-details.mjs'
+import { activityLabel } from './terminal-activity.mjs'
 import { ensurePrivateDir } from './private-state.mjs'
 import { ownerAlive, resolveOwnerPid } from './remote-control-state.mjs'
 import { connectionCredential, resolveDevspecMcpAuth } from './resolve-mcp-auth.mjs'
@@ -657,7 +659,26 @@ export function readConnectionView({
     work,
     workItems,
     automation,
+    activity: state === 'connected' ? currentActivity({ home, connectionId, workItems, automation }) : null,
   }
+}
+
+/**
+ * The DevSpec work under way, in words, for the line (item 1123277f,
+ * terminal-activity.mjs), from the turn marker and the details its wakes carried.
+ * Null when no turn is under way.
+ */
+export function currentActivity({ home = os.homedir(), connectionId, workItems = [], automation = null, now = Date.now() }) {
+  if (!connectionId) return null
+  const dir = path.join(home, REMOTE_DIR, 'connections')
+  const marker = readTurnMarker(connectionId, dir)
+  if (!marker || !isTurnMarkerActive(marker, now)) return null
+  return activityLabel({
+    marker,
+    details: readActivityDetails(connectionId, dir),
+    work: Array.isArray(workItems) ? workItems : [],
+    automation,
+  })
 }
 
 /**
@@ -771,12 +792,20 @@ export function formatStatusLine(view, work = [], telemetry = null) {
   if (view.sessionId) {
     parts.push(view.sessionTitle ? `“${view.sessionTitle}”` : 'untitled session')
   }
-  if (view.automation?.automation_name) {
+  // What the agent is doing for DevSpec now (item 1123277f). A running automation's
+  // or claimed task's label already names it, so its own field is left out.
+  const activity = typeof view.activity === 'string' ? view.activity : ''
+  if (activity) parts.push(activity)
+  const activityNamesAutomation = activity.startsWith('Running “') || activity === 'Running an automation'
+  const activityNamesTask = activity.startsWith('Implementing')
+  if (activityNamesAutomation) {
+    // named above
+  } else if (view.automation?.automation_name) {
     parts.push(`automation “${cleanLabel(view.automation.automation_name)}”`)
   } else if (view.automation?.run_id) {
     parts.push(`automation ${shortCode(view.automation.run_id)}`)
   }
-  if (items.length > 0) {
+  if (items.length > 0 && !activityNamesTask) {
     const latest = items[items.length - 1]
     const latestId = typeof latest === 'string' ? latest : latest?.id || ''
     const matchedItem =
