@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   managePollRequestOptions,
   parseArgs as parsePollArgs,
@@ -234,13 +235,14 @@ describe('Item 5 Parity: devspec-poll.mjs and devspec-question.mjs bridges', () 
 
     assert.equal(
       isSessionReplyToolCall('default_api:run_command', {
-        CommandLine: `node "/path/to/scripts/devspec-question.mjs" respond --connection-id ${CONN_ID} --message "Done"`,
+        // This plugin's own script (item 70067119: plumbing is recognised by its real path).
+        CommandLine: `node "${path.join(path.dirname(fileURLToPath(import.meta.url)), 'devspec-question.mjs')}" respond --connection-id ${CONN_ID} --message "Done"`,
       }),
       true,
     )
     assert.equal(
       isRemotePlumbingToolCall('default_api:run_command', {
-        CommandLine: `node "/path/to/scripts/devspec-question.mjs" use --connection-id ${CONN_ID} --input '{"action":"create"}'`,
+        CommandLine: `node "${path.join(path.dirname(fileURLToPath(import.meta.url)), 'devspec-question.mjs')}" use --connection-id ${CONN_ID} --input '{"action":"create"}'`,
       }),
       true,
     )

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.18
+
+- **The room no longer stops showing your agent as working while it runs a script that shares a name with the plugin's own.** The plugin leaves its own background commands (waiting for DevSpec, listening, polling) out of the agent's work. It used to spot them by file name anywhere in a command, so running another DevSpec plugin's script of the same name, or just writing the name in a note, could clear Working while your agent was busy. Now a command counts as the plugin's own only when the script it actually runs is in the plugin's own scripts folder.
+- **The plugin's own waiting no longer keeps your agent showing as working.** It is now recognised when run through `timeout`, `nice`, PowerShell or the Windows command shell, and when its Windows path is written with single backslashes.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.17
 
 - **A room task interrupted by a for-the-record notice comes back by itself.** If your agent was waiting on a background command or helper for a room task when a notice arrived that was only for the record, the plugin now hands the task back as soon as the waiting work's result reaches the agent. Its steps appear in the task's Activity again and its answer goes to the room. Until now this happened only if the agent ran a resume step the plugin suggested, and an agent that didn't left the task parked. What the agent did about the notice still stays out of the task's Activity.
