@@ -15,6 +15,7 @@
  * ADR b98a39a9 — no dual writers.
  */
 
+import { clearActivityDetails, rememberWakeActivity } from './activity-details.mjs'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -1230,6 +1231,15 @@ export function pendingParentResumeForHook(
  */
 export function recordTurnWake(connectionId, entry, dir = CONNECTIONS_DIR, now = Date.now()) {
   if (!connectionId) return null
+  const before = readTurnMarker(connectionId, dir)
+  // A wake that starts a new turn starts its details afresh (activity-details.mjs).
+  if (!before || !isTurnMarkerActive(before, now)) clearActivityDetails(connectionId, dir)
+  const written = recordTurnWakeOnMarker(connectionId, entry, dir, now)
+  if (written) rememberWakeActivity(connectionId, entry, dir, now)
+  return written
+}
+
+function recordTurnWakeOnMarker(connectionId, entry, dir, now) {
   const wake = turnWakeFromEntry(entry)
   let existing = readTurnMarker(connectionId, dir)
   // A stale marker (isTurnMarkerActive) is a turn that ended without its Stop, and
@@ -1531,6 +1541,7 @@ export function clearTurnMarker(connectionId, dir = CONNECTIONS_DIR) {
   } catch {
     /* ignore */
   }
+  clearActivityDetails(connectionId, dir)
 }
 
 export function recordOwnedLaunch(

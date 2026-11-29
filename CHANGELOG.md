@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.19
+
+- **The status line says what your agent is doing for DevSpec.** Next to the agent, project and room, it now names the work under way, in the same words DevSpec uses: "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #74", "Handling check finding", "Running “Nightly sweep”", "Answering a room message", "Answering a terminal prompt", or "Implementing “…”" with the title of the task it claimed. It stays up between tool calls and works without a room too.
+- **A check or notice in the middle of a task shows only while it's being handled.** Then the line goes back to the task. A notice counts as handled once your agent acts on it, even if it settles it quietly without a room reply. A for-the-record notice doesn't take over the line at all. When nothing is under way, no label is shown.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.18
 
 - **The room no longer stops showing your agent as working while it runs a script that shares a name with the plugin's own.** The plugin leaves its own background commands (waiting for DevSpec, listening, polling) out of the agent's work. It used to spot them by file name anywhere in a command, so running another DevSpec plugin's script of the same name, or just writing the name in a note, could clear Working while your agent was busy. Now a command counts as the plugin's own only when the script it actually runs is in the plugin's own scripts folder.
