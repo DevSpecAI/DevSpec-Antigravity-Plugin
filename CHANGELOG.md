@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.22
+
+- **Task scoping guidance and write-time oversized-task nudge (`size_check_ack`).** Antigravity's task tool shapes (`create_task`, `update_task`) and record-writing rules now align with DevSpec's parent-Brief-aware write-time oversized-task soft nudge (`core.keep-tasks-sized-for-one-pr`, `task_size_suggestion`, and one-use `size_check_ack`).
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.20
 
 - **Final-check fix loops now stop cleanly instead of grinding forever.** Antigravity's rules, remote-control skill, and Review tool shapes now align with DevSpec's five-finding-round fix budget, early evidence-backed escalation (`escalate_hold`), stopping fix pushes once a hold pauses for your decision, and human reaffirmation (`reaffirm`) in Review.
