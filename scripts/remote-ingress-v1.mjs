@@ -997,8 +997,10 @@ export function isRoomContextV1(value) {
 
 function activityEntry(value) {
   return (
-    exactKeys(value, ['kind', 'id', 'title', 'status', 'relation', 'creator']) &&
-    ['task', 'memory', 'artifact'].includes(value.kind) &&
+    value && typeof value === 'object' &&
+    ['task', 'memory', 'artifact', 'session'].includes(value.kind) &&
+    (value.kind !== 'session' || (value.relation === 'referenced' &&
+      (value.reason == null || nonempty(value.reason)))) &&
     uuid(value.id) &&
     nonempty(value.title) &&
     nullable(value.status, nonempty) &&
@@ -1226,9 +1228,6 @@ function envelopeV1(value) {
     return 'invalid active_session_plans projection'
   }
   if (roomContextLane && !isRoomContextV1(value.room_context)) return 'invalid room_context'
-  if (roomContextLane && Object.hasOwn(value, 'session_activity') && !isSessionActivityV1(value.session_activity)) {
-    return 'invalid session_activity'
-  }
   if (roomContextLane && Object.hasOwn(value, 'session_events') && !isSessionEventsV1(value.session_events)) {
     return 'invalid session_events'
   }
@@ -1281,11 +1280,11 @@ function envelopeV1(value) {
 
 /**
  * Validate an ingress value and determine whether it may wake this connection.
- * The returned envelope is the original object: command bytes and all canonical
+ * An unreadable optional inventory is marked unavailable; command bytes and all canonical
  * identity/order/delivery/window metadata are never rewritten or summarized.
  */
 export function normalizeRemoteIngressV1(input, connectionId) {
-  const target =
+  let target =
     record(input) && input.kind !== 'devspec.remote_ingress' && record(input.ingress)
       ? input.ingress
       : input
@@ -1295,6 +1294,11 @@ export function normalizeRemoteIngressV1(input, connectionId) {
     return { ok: false, error: 'ingress is not for this exact connection' }
   }
 
+  // Keep unreadable room references out of the cache without losing the wake.
+  if (Object.hasOwn(target, 'session_activity') && !isSessionActivityV1(target.session_activity)) {
+    target = { ...target, session_activity: { version: 1, advisory: true, status: 'unavailable',
+      as_of: new Date().toISOString(), revision: null, entries: [], truncated: false } }
+  }
   const conversational =
     target.wake.kind === 'conversational_command' &&
     target.wake.active === true &&

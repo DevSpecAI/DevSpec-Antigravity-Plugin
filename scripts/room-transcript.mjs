@@ -461,6 +461,11 @@ export function transcriptSummary(store, { dir = DEFAULT_DIR } = {}) {
 // Session activity: references, and the history of what happened to them
 // ---------------------------------------------------------------------------
 
+function roomReference({ kind, id, title, relation, creator, reason }) {
+  return { kind, id, title, relation, creator: creator ?? null,
+    ...(kind === 'session' && typeof reason === 'string' && reason ? { reason } : {}) }
+}
+
 /**
  * Keep the server's list of what the room produced and referenced as references
  * only: kind, id, title, relation and creator. Its status is how the record stood
@@ -473,9 +478,7 @@ export function observeSessionActivity(store, activity, now = new Date()) {
   store.activity.readAt = now.toISOString()
   store.activity.available = activity.status === 'available'
   if (activity.status !== 'available') return
-  store.activity.seen = new Map(activity.entries.map((entry) => [`${entry.kind}:${entry.id}`, {
-    kind: entry.kind, id: entry.id, title: entry.title, relation: entry.relation, creator: entry.creator,
-  }]))
+  store.activity.seen = new Map(activity.entries.map((entry) => [`${entry.kind}:${entry.id}`, roomReference(entry)]))
 }
 
 const eventOrder = (a, b) => (a.at === b.at ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : Date.parse(a.at) - Date.parse(b.at))
@@ -512,10 +515,10 @@ export function sessionActivityView(store) {
     note:
       'References to what this room produced or mentioned, and what happened to them ' +
       '(at = when it happened). Never how anything stands now: fetch a record with ' +
-      'get_task, get_memory or get_resource for that.',
+      'get_task, get_memory, get_resource or get_session_transcript for that.',
     list_readable: store.activity.available,
     last_read_at: store.activity.readAt,
-    items: [...store.activity.seen.values()].map(({ kind, id, title, relation, creator }) => ({ kind, id, title, relation, creator })),
+    items: [...store.activity.seen.values()],
     events_readable: store.activity.eventsReadable,
     events: store.activity.events,
   }
@@ -622,7 +625,7 @@ export function loadTranscriptStore(connectionId, sessionId, { dir = DEFAULT_DIR
       // because both were claims about state rather than history (item 744c9724).
       store.activity.seen = new Map(activity.seen.filter((item) => item?.kind && item?.id).map((item) => [
         `${item.kind}:${item.id}`,
-        { kind: item.kind, id: item.id, title: item.title, relation: item.relation, creator: item.creator ?? null },
+        roomReference(item),
       ]))
       store.activity.readAt = activity.read_at ?? null
       store.activity.available = typeof activity.available === 'boolean' ? activity.available : null

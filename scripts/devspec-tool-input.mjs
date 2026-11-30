@@ -31,10 +31,14 @@ import { versionedConnectionArguments } from './connection-version.mjs'
 import { launchGuard, resolveOwnConnectionId } from './launch-guard.mjs'
 import {
   currentTurnStampNoticeIds,
-  extractAntigravityTrailFromTranscript,
+  isRemotePlumbingToolCall,
+  parkedParentWriteAmbiguity,
+  resumeOnRoomTaskMove,
   parseTranscriptPath,
   readTurnMarker,
+  reconcileCompletedOwnedWork,
   recordNoticeReply,
+  flushTurnTrailBeforeReply,
   resolveHookConversationId,
   writeExplicitReplyMarker,
 } from './mirror-turn.mjs'
@@ -42,7 +46,7 @@ import { normalizeNoticeIds, postCanTakeTurnNotices } from './notice-reply.mjs'
 import { inferAntigravityTranscriptPath, readStateFile } from './remote-control-state.mjs'
 import { devspecToolFromName, isDevspecServerName } from './devspec-server.mjs'
 import { PROVENANCE_REF_TOOLS, REQUEST_REF_TOOLS, stampRequest } from './request-ref.mjs'
-import { readRequestState } from './requests.mjs'
+import { readRequestState, startsBackgroundWork } from './requests.mjs'
 import { prePostHoldObject } from './room-unread.mjs'
 import { readConnectionTelemetry } from './statusline.mjs'
 import { isEntryPoint } from './entry-point.mjs'
@@ -155,14 +159,95 @@ function readProjectPin(cwd) {
   }
 }
 
-export function prepareDevspecToolInput(input, { env = process.env, home = os.homedir() } = {}) {
-  if (!input || typeof input !== 'object') return {}
-
-  // 1. Background launch guard during multi-requester turns
-  const guard = launchGuard(input, { home, env })
-  if (guard?.decision === 'deny' || guard?.hookSpecificOutput?.permissionDecision === 'deny') {
-    return guard
+function resumeParkedTaskOnRoomMessage(input, { env, home, now }) {
+  try {
+    const conversationId = resolveHookConversationId(input, env)
+    const connectionId = resolveOwnConnectionId(conversationId, { home })
+    if (!connectionId) return
+    const connDir = path.join(home, '.devspec', 'remote-control', 'connections')
+    resumeOnRoomTaskMove(connectionId, {
+      dir: connDir,
+      conversationId,
+      transcriptPath: parseTranscriptPath(JSON.stringify(input)) || null,
+      now,
+    })
+  } catch {
+    /* the message still goes; the task stays parked as before */
   }
+}
+
+function checkParkedParentAmbiguity(
+  input,
+  rawToolName,
+  rawToolInput,
+  verb,
+  toolInput,
+  { env, home },
+) {
+  if (isRemotePlumbingToolCall(rawToolName, rawToolInput)) return null
+  const isBackgroundLaunch = startsBackgroundWork(rawToolName, rawToolInput)
+  const isTrackedDevspecWrite =
+    Boolean(verb) &&
+    (REQUEST_REF_TOOLS.has(verb) || PROVENANCE_REF_TOOLS.has(verb)) &&
+    verb !== 'claim_check_job' &&
+    verb !== 'record_check_rulings' &&
+    verb !== 'release_check_job' &&
+    !(verb === 'post_session_message' && toolInput?.system_notice_ids !== undefined) &&
+    !toolInput?.request_ref &&
+    !toolInput?.provenance_ref &&
+    !toolInput?.work_claim_ref
+  if (!isBackgroundLaunch && !isTrackedDevspecWrite) return null
+
+  const conversationId = resolveHookConversationId(input, env)
+  const connectionId = resolveOwnConnectionId(conversationId, { home })
+  if (!connectionId) return null
+  const connDir = path.join(home, '.devspec', 'remote-control', 'connections')
+  const marker = readTurnMarker(connectionId, connDir)
+  if (!marker?.heldParent || marker.otherWake) return null
+  // While a check job is still unsettled, helper subagents launched for the check
+  // must never be blocked by a completed parent launch.
+  if (isBackgroundLaunch && !isTrackedDevspecWrite && marker.checkJobWake && !marker.checkJobRuled) {
+    return null
+  }
+  const connState = readStateFile(connectionId, connDir)
+  const effectiveConvId = conversationId || connState?.local_id || null
+  const transcriptPath =
+    parseTranscriptPath(JSON.stringify(input)) ||
+    connState?.transcript_path ||
+    inferAntigravityTranscriptPath(effectiveConvId) ||
+    null
+  const reconciled = transcriptPath
+    ? reconcileCompletedOwnedWork(connectionId, marker, transcriptPath, connDir, {
+        conversationId: effectiveConvId,
+      })
+    : null
+  const ambiguity = parkedParentWriteAmbiguity(connectionId, marker, {
+    dir: connDir,
+    reconciled,
+    conversationId: effectiveConvId,
+  })
+  if (!ambiguity) return null
+  return {
+    decision: 'deny',
+    reason: ambiguity.reason,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: ambiguity.reason,
+    },
+  }
+}
+
+/**
+ * `onReplyTrail`, when given, hears about an explicit reply about to go out, with the
+ * turn's steps from the transcript, so `runDevspecToolInput` can send the ones DevSpec
+ * does not have yet as a live Activity update before the reply (the reply carries none).
+ */
+export function prepareDevspecToolInput(
+  input,
+  { env = process.env, home = os.homedir(), now = Date.now(), onReplyTrail = null } = {},
+) {
+  if (!input || typeof input !== 'object') return {}
 
   const rawToolName = input.tool_name ?? input.toolName ?? input.toolCall?.name ?? ''
   const rawToolInput = input.tool_input ?? input.toolInput ?? input.toolCall?.args
@@ -173,6 +258,40 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
     argumentsWasString,
     argumentsKey,
   } = unwrapDevspecToolCall(rawToolName, rawToolInput)
+
+  // 0. If a mid-wait pause is still parked AND a parent background launch with
+  //    a known open request has already completed, deny ambiguous DevSpec writes
+  //    and background launches until the agent either resumes the parked room
+  //    task (`resume`) or explicitly confirms pause follow-up (`serve --unstated`)
+  //    — never dropping the parent requester and never mis-stamping check/notice
+  //    follow-up writes (decision ce71a72b).
+  // A room message that is not a notice reply, sent while a for-the-record pause
+  // holds the room task, is the agent's first move for that task: hand the task back
+  // before the message goes, so it answers the room task (item ceefb671).
+  if (
+    verb === 'post_session_message' &&
+    toolInput?.system_notice_ids === undefined &&
+    toolInput?.phase !== 'trail' &&
+    toolInput?.phase !== 'needs_input'
+  ) {
+    resumeParkedTaskOnRoomMessage(input, { env, home, now })
+  }
+  const parkedDeny = checkParkedParentAmbiguity(
+    input,
+    rawToolName,
+    rawToolInput,
+    verb,
+    toolInput,
+    { env, home },
+  )
+  if (parkedDeny) return parkedDeny
+
+  // 1. Background launch guard during multi-requester turns
+  const guard = launchGuard(input, { home, env })
+  if (guard?.decision === 'deny' || guard?.hookSpecificOutput?.permissionDecision === 'deny') {
+    return guard
+  }
+
   if (!verb || !toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) {
     return {}
   }
@@ -189,8 +308,8 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
   const connState = connectionId ? readStateFile(connectionId, connDir) : null
 
   let next = { ...toolInput }
-  // Set when this hook attaches the trail itself; a trail the model passed is never trimmed here.
-  let trailAttached = false
+  // The turn's steps, for the live Activity update sent just before an explicit reply.
+  let replyTrail = null
   if (verb === 'post_session_message' && next.provenance_ref !== undefined) {
     delete next.provenance_ref
   }
@@ -319,8 +438,12 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
   //    record the explicit reply marker, stamp local-turn unbound flags when answering
   //    a local terminal prompt, stamp live mechanical telemetry (`agent_stats` and
   //    `model`) so LLM-guessed model names never override the host-reported model,
-  //    and automatically attach `work_trail` + `trail_events` from the current turn's
-  //    Antigravity transcript if not already supplied.
+  //    and name the transcript for the live Activity update `runDevspecToolInput` sends
+  //    just before the reply with the turn's steps not delivered yet. The reply itself
+  //    carries no Activity: steps reach DevSpec only as live updates, and DevSpec copies
+  //    the attempt's steps onto the finished reply, so `trail_events` or `work_trail`
+  //    the model put on the reply itself are dropped. A progress post ends nothing: the
+  //    steps after it go on streaming (item 69b72464).
   if (
     verb === 'post_session_message' &&
     !noticeReply &&
@@ -372,31 +495,21 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
         }
       }
     }
-    if (!next.work_trail && !next.trail_events) {
+    if (next.work_trail !== undefined || next.trail_events !== undefined) {
+      next = { ...next }
+      delete next.work_trail
+      delete next.trail_events
+    }
+    if (targetConnId && turnMarker) {
       const tPath =
         parseTranscriptPath(JSON.stringify(input)) ||
         connState?.transcript_path ||
         inferAntigravityTranscriptPath(conversationId || connState?.local_id)
-      if (tPath && fs.existsSync(tPath)) {
-        try {
-          const { events, markdown } = extractAntigravityTrailFromTranscript(
-            fs.readFileSync(tPath, 'utf8'),
-            {
-              sinceMs: turnMarker?.startedAt ?? null,
-              stopAtReply: true,
-              transcriptPath: tPath,
-            },
-          )
-          if (markdown && events.length > 0) {
-            next = { ...next, work_trail: markdown, trail_events: events }
-            trailAttached = true
-          }
-        } catch {
-          /* non-fatal */
-        }
-      }
+      replyTrail = { connectionId: targetConnId, transcriptPath: tPath || null, connectionsDir: connDir }
     }
   }
+
+  if (replyTrail && typeof onReplyTrail === 'function') onReplyTrail(replyTrail)
 
   // Check if anything changed
   const changed =
@@ -412,7 +525,6 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
           [argumentsKey || 'Arguments']: argumentsWasString ? JSON.stringify(args) : args,
         }
       : args
-  if (trailAttached) next = fitTrailToHookLine(next, wrapArgs)
   const finalOverwrite = wrapArgs(next)
 
   return {
@@ -428,66 +540,10 @@ export function prepareDevspecToolInput(input, { env = process.env, home = os.ho
 /**
  * Antigravity reads each hook's stdout with Go's bufio.Scanner, whose default token
  * limit (bufio.MaxScanTokenSize) is 64 KiB: a longer line fails the hook ("token too
- * long") and the call goes out with nothing this hook stamped (item bbf7b679). The
- * trail attached to a session reply is the only part that grows without limit, so it
- * is the part that gives way, measured against the line actually written.
+ * long") and the call goes out with nothing this hook stamped (item bbf7b679). Measured
+ * against the line actually written.
  */
 export const HOOK_STDOUT_LIMIT_BYTES = 64 * 1024
-
-function hookLineBytes(overwrite) {
-  return Buffer.byteLength(`${JSON.stringify(toProtoPreToolResult({ decision: 'allow', overwrite }))}\n`, 'utf8')
-}
-
-/** The largest count in [0, total] that `fits`, given that fitting only gets easier as the count falls. */
-function largestFitting(total, fits) {
-  let low = 0
-  let high = total
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2)
-    if (fits(mid)) low = mid
-    else high = mid - 1
-  }
-  return low
-}
-
-/**
- * Fit an attached trail into the hook's one line, without cutting any single step.
- * Oldest events go first: the server merges trail events by seq and keeps the ones it
- * already holds for this turn (streamed while the turn ran), so leaving them out of
- * this reply loses nothing it has. Only if no event fits does the markdown give way,
- * from its oldest steps, with a note saying how many were left out; only if even one
- * line cannot fit is the trail left off this reply.
- */
-export function fitTrailToHookLine(args, wrapArgs = (value) => value, limit = HOOK_STDOUT_LIMIT_BYTES) {
-  const fits = (candidate) => hookLineBytes(wrapArgs(candidate)) < limit
-  if (fits(args)) return args
-  const events = Array.isArray(args.trail_events) ? args.trail_events : []
-  const withEvents = (kept) => {
-    const candidate = { ...args }
-    if (kept > 0) candidate.trail_events = events.slice(events.length - kept)
-    else delete candidate.trail_events
-    return candidate
-  }
-  const keptEvents = largestFitting(events.length, (kept) => fits(withEvents(kept)))
-  if (keptEvents > 0 || fits(withEvents(0))) return withEvents(keptEvents)
-
-  const base = withEvents(0)
-  const lines = String(args.work_trail || '').split('\n')
-  const withLines = (kept) => {
-    const candidate = { ...base }
-    const left = lines.length - kept
-    candidate.work_trail = [
-      `> … ${left} earlier ${left === 1 ? 'step' : 'steps'} not shown here (Antigravity limits how much a hook can pass on; every step remains in the Antigravity conversation)`,
-      ...lines.slice(left),
-    ].join('\n')
-    return candidate
-  }
-  const keptLines = largestFitting(lines.length - 1, (kept) => fits(withLines(kept)))
-  if (keptLines > 0) return withLines(keptLines)
-  const bare = { ...base }
-  delete bare.work_trail
-  return bare
-}
 
 export async function runDevspecToolInput(raw = '', options = {}) {
   let parsed = {}
@@ -496,7 +552,32 @@ export async function runDevspecToolInput(raw = '', options = {}) {
   } catch {
     return null
   }
-  const out = prepareDevspecToolInput(parsed, options)
+  let replyTrail = null
+  const out = prepareDevspecToolInput(parsed, {
+    ...options,
+    onReplyTrail: (trail) => {
+      replyTrail = trail
+    },
+  })
+  // The reply waits for its turn's steps not delivered yet to reach DevSpec as a live
+  // Activity update (bounded by TRAIL_FLUSH_TIMEOUT_MS), and goes out whatever happens
+  // to it.
+  if (replyTrail) {
+    try {
+      const state = readStateFile(replyTrail.connectionId, replyTrail.connectionsDir)
+      await flushTurnTrailBeforeReply(state, {
+        connectionsDir: replyTrail.connectionsDir,
+        transcriptPath: replyTrail.transcriptPath,
+        when: 'pre_reply',
+        ...(options.call ? { call: options.call } : {}),
+        ...(options.home ? { home: options.home } : {}),
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.log ? { log: options.log } : {}),
+      })
+    } catch {
+      /* the reply goes out regardless */
+    }
+  }
   if (out && Object.keys(out).length > 0) return out
 
   // The agent's commits are noted by the git stand-in on its shell PATH, whatever the

@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.29.22
+
+- **Task scoping guidance and write-time oversized-task nudge (`size_check_ack`).** Antigravity's task tool shapes (`create_task`, `update_task`) and record-writing rules now align with DevSpec's parent-Brief-aware write-time oversized-task soft nudge (`core.keep-tasks-sized-for-one-pr`, `task_size_suggestion`, and one-use `size_check_ack`).
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.21
+
+- **Stronger requirement wording guidance and write-time wording soft nudge.** Antigravity's record-writing rules and knowledge tool shapes now teach agents to write requirements as durable, well-scoped, checkable principles held to a project-wide commitment bar, and include `wording_check_ack` for DevSpec's `wording_suggestion` soft nudge on `record_requirement`, `supersede_requirement`, and `update_requirement`.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.20
+
+- **Final-check fix loops now stop cleanly instead of grinding forever.** Antigravity's rules, remote-control skill, and Review tool shapes now align with DevSpec's five-finding-round fix budget, early evidence-backed escalation (`escalate_hold`), stopping fix pushes once a hold pauses for your decision, and human reaffirmation (`reaffirm`) in Review.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.19
+
+- **The status line says what your agent is doing for DevSpec.** Next to the agent, project and room, it now names the work under way, in the same words DevSpec uses: "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #74", "Handling check finding", "Running “Nightly sweep”", "Answering a room message", "Answering a terminal prompt", or "Implementing “…”" with the title of the task it claimed. It stays up between tool calls and works without a room too.
+- **A check or notice in the middle of a task shows only while it's being handled.** Then the line goes back to the task. A notice counts as handled once your agent acts on it, even if it settles it quietly without a room reply. A for-the-record notice doesn't take over the line at all. When nothing is under way, no label is shown.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.18
+
+- **The room no longer stops showing your agent as working while it runs a script that shares a name with the plugin's own.** The plugin leaves its own background commands (waiting for DevSpec, listening, polling) out of the agent's work. It used to spot them by file name anywhere in a command, so running another DevSpec plugin's script of the same name, or just writing the name in a note, could clear Working while your agent was busy. Now a command counts as the plugin's own only when the script it actually runs is in the plugin's own scripts folder.
+- **The plugin's own waiting no longer keeps your agent showing as working.** It is now recognised when run through `timeout`, `nice`, PowerShell or the Windows command shell, and when its Windows path is written with single backslashes.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.17
+
+- **A room task interrupted by a for-the-record notice comes back by itself.** If your agent was waiting on a background command or helper for a room task when a notice arrived that was only for the record, the plugin now hands the task back as soon as the agent turns back to it: when it posts the task's answer in the room, or says a DevSpec change is for that room message. Its answer is filed under the task. Until now this happened only if the agent ran a resume step the plugin suggested, and an agent that didn't left the task parked. The plugin doesn't hand it back just because the waiting work finished, because the agent may still be doing what the notice needs, such as fixing a build. Everything up to the moment it turns back stays out of the task's Activity, including a few of the task's own steps just before that moment.
+- **A notice that needed a person still waits for your agent.** The task comes back once the agent has replied about the notice, or settled it quietly, and run the resume step. The agent's rules now say exactly when.
+- The 0.29.10 entry about restoring room tasks now says what it actually did.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.16
+
+- **Dependency updates can be held back until a date.** When an update needs only the right timing, such as not before 1 January, your agent can now record it as held back with a "not before" date instead of opening a task. DevSpec marks it worth another look on that day, so it lands like any other update.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.15
+
+- **Every step of a turn reaches Activity, once, as it happens.** Posting a progress message in the room no longer ends your agent's Activity: the commands it runs afterwards, and everything up to its final answer, appear too. Each live update carries only the steps DevSpec does not have yet (or whose details changed, such as a task title learned later), so a long turn no longer resends its whole list on every tool call. When the turn ends, any steps not delivered yet are sent before the turn is closed.
+- **Faster on long conversations.** On each tool call the plugin reads only the current turn's part of Antigravity's conversation file, and not at all when it has not changed. A step from an earlier turn that Antigravity stored shortened no longer makes it load the full conversation.
+- **Checks, notices and automations show their work in Activity.** While your agent handles one of these in a room, its steps appear in Activity like any other work. Outside a room nothing is sent. Steps of a check or notice handled in the middle of a room command stay out of that command's Activity.
+- **Nothing is dropped silently.** A step DevSpec refuses, or that cannot be read or sent, stays queued for the next update, and the plugin writes a `[devspec-trail]` line saying how many steps did not arrive and why.
+- **Activity is a live stream of steps; replies carry none.** Your agent's steps now reach DevSpec only as live Activity updates sent while it works, each carrying just the structured steps Activity is built from (no `message`, no text copy of the list). Replies, including the fallback reply posted when a turn ends without one, carry no Activity at all: just before a reply goes out, the plugin sends any steps DevSpec does not have yet as one last live update, so they land before the reply closes the turn, and DevSpec shows the turn's steps with the finished reply. When every step has already been sent, no extra call is made. Steps or a `work_trail` the agent puts on a reply itself are dropped.
+- **Nothing is trimmed to fit a reply.** Replies no longer have to squeeze a long Activity list into Antigravity's 64 KiB hook line. A reply waits at most 6 seconds for the last live update; if that update is refused or times out, the reply still goes out and the plugin writes one `[devspec-trail]` line saying how many steps DevSpec did not receive and why.
+- Requires a DevSpec server that accepts Activity-only updates (a live update with no `message`).
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.14
+
+- **Dependency updates follow DevSpec's current rules.** When your agent handles a dependency update, including a Dependabot or Renovate pull request, a check after it goes live, or an update held back, it now follows the dependency rules DevSpec serves rather than an older summary of them kept in the plugin, so it keeps up when those rules change.
+- The dependency review and inventory tool shapes now include every field DevSpec currently accepts.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.13
+
+Related rooms appear once in the room file with their optional match reason. Unreadable reference data no longer blocks a room message.
+
+## 0.29.11
+
+- **DevSpec now shows live working state and what your agent is working on for every kind of wake.** When your agent is woken by a DevSpec notice (such as a broken pull-request requirement or unlinked commit review), a check job, an automation run, a room command, or a prompt typed in the terminal, the plugin now reports its exact active subject and advancing progress on live updates, keepalives, and pickups — without ever starting a room message waiting behind it. When the turn finishes, it clears the active subject cleanly on the live idle beat.
+- **Activity stays clean without raw Technical details output.** Current Antigravity tool calls (`read_file`, `edit_file`, `write_file`, `search_web`, and single-subagent `invoke_subagent` delegations) report structured Significant activity steps during room and terminal turns, while the plugin no longer sends raw `work_trail` text or non-command Technical details dumps during notices, check jobs, or automations.
+- **Long silent turns stay live for up to 24 hours.** Aligned the plugin's last-resort turn cutoff with DevSpec's 24-hour staleness bound (up from 60 minutes) so deep reasoning, long builds, and background subagent or command waits no longer flip a live agent to idle prematurely.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.10
+
+- **A background notification arriving while your agent is waiting on a command no longer silences the rest of your task.** If your agent was working on a room request, paused to wait on a background command or subagent, and a quiet DevSpec notification woke it in the meantime, finishing that background command mid-turn used to leave the rest of the task stuck in silent notice mode with no live progress updates. From this version the plugin could hand your room task and active request back once the waiting work finished, but only when your agent ran the resume step the plugin suggested after handling the notice; an agent that skipped it left the task parked. 0.29.17 does it without that step for for-the-record notices, once the agent turns back to the task. Standalone notifications, check rulings and automations stay quiet as before.
+- **Ordinary background commands that mention plugin script names stay tracked as active work.** Running tests, git commands, or commits whose arguments happen to mention the plugin's remote-control filenames used to be mistaken for internal connection plumbing, causing your agent to show as idle while it was still working. The plugin now excludes only commands that actually run its own remote-control scripts.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.9
+
+- **A message sent to an agent that has just joined or resumed a busy room is picked up within seconds.** While the agent was still loading earlier room history, a new message's nudge could be thrown away by the next page of history, and the agent then slept for up to 45 seconds before noticing it. The plugin now keeps a nudge until a check that actually read the room's latest messages has succeeded. A reply that only carried a question answer, a page of older history, or a reply that could not be applied no longer counts.
+- **A check that fails or times out is retried after its short back-off.** Before, the agent went back to sleep until the next nudge or the 45-second safety timer. The same now applies when DevSpec answers “nothing new” but says it could not actually look at the room (DevSpec reports this from its next release; older servers are treated as before). Idle agents make no more checks than before.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.6
+
+- **Inventory Map connections are now recorded directly as live editable links.** Updated the `manage_inventory_connections` tool shape and Inventory guidance to use `action: "record"` (with `evidence` required) so verified connections appear directly on the Inventory Map without a separate confirmation step, while keeping legacy `propose` and `confirm` actions compatible.
+- Update the plugin and start a new `agy` session to pick this up.
+
+## 0.29.5
+
+- **Your agent can now manage Inventory Map connections with proper request attribution.** Added `manage_inventory_connections` to the tool shapes and request-attribution hooks so agents can list existing links and propose verified connections with code or config evidence.
+- **Updated Inventory tool shapes and guidance.** Added curated platform profile lookups (`profile_for_provider`, `profile_for_resource_type`, `include_profiles`), `profile_fields`, and write-time duplicate confirmation (`preview_ack`) to the knowledge tool reference, and updated Inventory record guidance for discovery audits, plain human-readable names, accurate resource types, and companion Document/Memory links.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.4
 
 - **When your agent changes someone else's record while ruling a check or handling a notice, you now hear about it.** DevSpec asks the agent to tell you about some changes, such as one to a record that is not yours, even on a turn no room message started. Until now, if the agent did not say so itself, the plugin posted the agent's last words to the room in a way DevSpec turned down on such a turn, or filed as a reply to another message, and a turn down was dropped without anyone knowing. The plugin now posts those words the way DevSpec takes them on such a turn, as the agent's own message rather than as the answer to another one.

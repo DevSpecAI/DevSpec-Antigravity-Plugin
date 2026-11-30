@@ -17,7 +17,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { prepareDevspecToolInput } from './devspec-tool-input.mjs'
+import { prepareDevspecToolInput, runDevspecToolInput } from './devspec-tool-input.mjs'
+import {
+  TRAIL_FLUSH_TIMEOUT_MS,
+  streamTurnTrailIfChanged,
+  trailRefusalPath,
+  trailStatePath,
+  writeTurnMarker,
+} from './mirror-turn.mjs'
 import { serveMain } from './devspec-serve-request.mjs'
 import { runPostInvocation } from './post-invocation.mjs'
 import { runPreInvocation } from './pre-invocation.mjs'
@@ -165,7 +172,7 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
     }
   })
 
-  it('unwraps call_mcp_tool for devspec, writes explicit-reply marker, and attaches work_trail + trail_events on post_session_message', () => {
+  it('unwraps call_mcp_tool for devspec, writes explicit-reply marker, and sends the reply with no Activity (no trail_events, no work_trail) on post_session_message', () => {
     const fx = makeFixture()
     try {
       const transcriptPath = path.join(fx.home, 'transcript.jsonl')
@@ -237,12 +244,62 @@ describe('PreToolUse mechanical input stamping (overwrite)', () => {
         provider: 'google',
         id: 'Gemini 4 Argon',
       })
-      assert.match(res.overwrite.Arguments.work_trail, /Reading room state/)
-      assert.equal(res.overwrite.Arguments.trail_events.length, 2)
+      assert.equal('work_trail' in res.overwrite.Arguments, false)
+      assert.equal('trail_events' in res.overwrite.Arguments, false, 'a reply carries no Activity')
       assert.equal(
         fs.existsSync(path.join(fx.connDir, `${CONN_ID}.explicit-reply`)),
         true,
       )
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('strips trail_events and work_trail the model put on an explicit reply itself, and hands the turn to the pre-reply flush instead', () => {
+    const fx = makeFixture()
+    try {
+      writeTurnMarker(CONN_ID, { startedAt: Date.parse('2026-11-28T10:00:00.000Z'), remoteTurn: true }, fx.connDir)
+      const handed = []
+      const transcriptPath = path.join(fx.home, 'transcript.jsonl')
+      fs.writeFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-28T10:00:01.000Z',
+          tool_calls: [{ name: 'view_file', args: { AbsolutePath: '/tmp/room.json', toolAction: 'Reading room state' } }],
+        }) + '\n',
+      )
+
+      const res = prepareDevspecToolInput(
+        {
+          conversationId: CONV_ID,
+          transcriptPath,
+          tool_name: 'call_mcp_tool',
+          tool_input: {
+            ServerName: 'devspec',
+            ToolName: 'post_session_message',
+            Arguments: {
+              message: 'Done.',
+              complete_turn: true,
+              work_trail: '✓ `read` — `/tmp/room.json` → Reading room state',
+              trail_events: [{ seq: 1, kind: 'tool', name: 'read', status: 'ok', args: '/tmp/model-made.json' }],
+            },
+          },
+        },
+        { home: fx.home, env: {}, onReplyTrail: (trail) => handed.push(trail) },
+      )
+
+      assert.equal(res.decision, 'allow')
+      const sent = res.overwrite.Arguments
+      assert.equal('work_trail' in sent, false, 'a reply never forwards a text copy of the Activity list')
+      assert.equal('trail_events' in sent, false, 'a reply never carries Activity, not even steps the model wrote')
+      assert.equal(sent.message, 'Done.')
+      assert.equal(sent.complete_turn, true)
+      assert.equal(handed.length, 1)
+      assert.equal(handed[0].connectionId, CONN_ID)
+      assert.equal(handed[0].transcriptPath, transcriptPath, 'the pre-reply flush reads the steps from the transcript')
+      assert.equal('events' in handed[0], false, 'never the model-made list')
     } finally {
       fx.cleanup()
     }
@@ -499,5 +556,176 @@ describe('room-unread.mjs pre-post hold and injectSteps awareness', () => {
     } finally {
       fx.cleanup()
     }
+  })
+})
+
+describe('pre-reply Activity flush: steps go to DevSpec as live updates, never on the reply', () => {
+  const startedAt = Date.parse('2026-11-28T10:00:00.000Z')
+
+  // A signed-in connection on a room turn whose transcript holds `steps` tool steps.
+  function replyFixture({ steps = 3 } = {}) {
+    const fx = makeFixture()
+    const state = {
+      connection_id: CONN_ID,
+      session_id: SESS_ID,
+      project_id: PROJ_ID,
+      local_id: CONV_ID,
+      agent_name: 'Antigravity',
+      enabled: true,
+      token: 'dvs_test_trail_flush_tok',
+      mcp_url: 'https://api.devspec.ai/api/mcp',
+    }
+    writeStateFile(state, fx.connDir)
+    writeTurnMarker(CONN_ID, { startedAt, remoteTurn: true, held: false }, fx.connDir)
+    const transcriptPath = path.join(fx.home, 'transcript.jsonl')
+    fs.writeFileSync(
+      transcriptPath,
+      Array.from({ length: steps }, (_, idx) =>
+        JSON.stringify({
+          step_index: idx + 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(startedAt + 1_000 * (idx + 1)).toISOString(),
+          tool_calls: [
+            { name: 'default_api:read_file', args: { Path: `/repo/file-${idx + 1}.ts`, toolAction: `Reading file ${idx + 1}` } },
+          ],
+        }),
+      ).join('\n') + '\n',
+    )
+    const raw = JSON.stringify({
+      conversationId: CONV_ID,
+      transcriptPath,
+      tool_name: 'call_mcp_tool',
+      tool_input: {
+        ServerName: 'devspec',
+        ToolName: 'post_session_message',
+        Arguments: { message: 'Done.', complete_turn: true },
+      },
+    })
+    return { fx, raw, state: { ...state, transcript_path: transcriptPath } }
+  }
+
+  it('sends the outstanding steps as one live update with no message before returning the reply, which carries no trail_events', async () => {
+    const { fx, raw } = replyFixture({ steps: 3 })
+    try {
+      const calls = []
+      let flushSettled = false
+      const logged = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async (req) => {
+          calls.push(req)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          flushSettled = true
+          return { ok: true }
+        },
+        log: (line) => logged.push(line),
+      })
+
+      assert.equal(flushSettled, true, 'the hook waits for the update before answering')
+      assert.equal(calls.length, 1, 'exactly one live update')
+      const flush = calls[0]
+      assert.equal(flush.name, 'post_session_message')
+      assert.equal(flush.timeoutMs, TRAIL_FLUSH_TIMEOUT_MS)
+      assert.equal(flush.arguments.phase, 'trail')
+      assert.equal(flush.arguments.connection_id, CONN_ID)
+      assert.equal(flush.arguments.session_id, SESS_ID)
+      assert.equal('message' in flush.arguments, false, 'a live update carries no text copy')
+      assert.deepEqual(
+        flush.arguments.trail_events.map((e) => [e.seq, e.name, e.args]),
+        [
+          [1, 'read', '/repo/file-1.ts'],
+          [2, 'read', '/repo/file-2.ts'],
+          [3, 'read', '/repo/file-3.ts'],
+        ],
+      )
+
+      const reply = out.overwrite.Arguments
+      assert.equal(reply.message, 'Done.')
+      assert.equal(reply.complete_turn, true)
+      assert.equal('trail_events' in reply, false, 'the reply carries no Activity')
+      assert.equal('work_trail' in reply, false)
+      assert.deepEqual(logged, [])
+      const trailState = JSON.parse(fs.readFileSync(trailStatePath(CONN_ID, fx.connDir), 'utf8'))
+      assert.equal(trailState.eventCount, 3)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('makes no extra call when the live stream already delivered every step', async () => {
+    const { fx, raw, state } = replyFixture({ steps: 2 })
+    try {
+      const streamed = await streamTurnTrailIfChanged(state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async () => ({ ok: true }),
+      })
+      assert.equal(streamed.streamed, true, 'the live stream delivered both steps')
+
+      const calls = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async (req) => {
+          calls.push(req)
+          return { ok: true }
+        },
+        log: () => assert.fail('nothing to report'),
+      })
+      assert.equal(calls.length, 0, 'nothing new since the last delivery')
+      assert.equal('trail_events' in out.overwrite.Arguments, false)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('still returns the reply and logs one line when the pre-reply update is refused', async () => {
+    const { fx, raw } = replyFixture({ steps: 4 })
+    try {
+      const logged = []
+      const out = await runDevspecToolInput(raw, {
+        home: fx.home,
+        env: {},
+        call: async () => {
+          const err = new Error('trail refused for this turn')
+          err.code = 'MCP_TOOL_REFUSAL'
+          err.details = { code: 'turn_not_open', message: 'trail refused for this turn' }
+          throw err
+        },
+        log: (line) => logged.push(line),
+      })
+
+      const reply = out.overwrite.Arguments
+      assert.equal(reply.message, 'Done.')
+      assert.equal(reply.complete_turn, true)
+      assert.equal('trail_events' in reply, false)
+
+      assert.equal(logged.length, 1)
+      assert.ok(logged[0].endsWith('\n') && logged[0].indexOf('\n') === logged[0].length - 1, 'one line')
+      assert.ok(logged[0].startsWith('[devspec-trail] '))
+      const diag = JSON.parse(logged[0].slice('[devspec-trail] '.length))
+      assert.equal(diag.reason, 'pre_reply_flush_failed')
+      assert.equal(diag.undelivered, 4)
+      assert.equal(diag.flush, 'server_refused')
+      assert.equal(diag.refusal.code, 'turn_not_open')
+      assert.equal(logged[0].includes('dvs_test_trail_flush_tok'), false, 'the token never reaches the log')
+      assert.ok(fs.existsSync(trailRefusalPath(CONN_ID, fx.connDir)), 'the refusal is recorded like any trail refusal')
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('keeps the pre-reply update inside the PreToolUse and Stop hook time limits in hooks.json', () => {
+    const hooks = JSON.parse(fs.readFileSync(new URL('../hooks.json', import.meta.url), 'utf8'))
+    const entries = Object.values(hooks).flatMap((group) => [
+      ...(group.PreToolUse ?? []).flatMap((entry) => entry.hooks ?? [entry]),
+      ...(group.Stop ?? []).flatMap((entry) => entry.hooks ?? [entry]),
+    ])
+    const preToolHook = entries.find((hook) => String(hook.command).includes('devspec-tool-input.mjs'))
+    const stopHook = entries.find((hook) => String(hook.command).includes('mirror-turn.mjs stop'))
+    assert.ok(preToolHook && stopHook, 'both hooks are registered')
+    assert.ok(TRAIL_FLUSH_TIMEOUT_MS < preToolHook.timeout * 1_000)
+    assert.ok(TRAIL_FLUSH_TIMEOUT_MS < stopHook.timeout * 1_000)
   })
 })

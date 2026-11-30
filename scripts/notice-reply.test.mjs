@@ -201,15 +201,42 @@ describe('a turn woken only by notices', () => {
     }
   })
 
-  it('streams no trail, which the server would file under the previous command', async () => {
+  it('sends a standalone notice turn\'s steps to Activity while in a room (item 69b72464)', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, noticeEntry(NOTICE_A), fx.connDir)
+      fs.appendFileSync(
+        fx.transcriptPath,
+        `${JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(Date.now() + 1000).toISOString(),
+          thinking: 'Checking the held branch before replying.',
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/index.ts' } }],
+        })}\n`,
+      )
       const calls = []
       const state = JSON.parse(fs.readFileSync(path.join(fx.connDir, `${CONN_ID}.json`), 'utf8'))
-      const res = await streamTurnTrailIfChanged(state, { connectionsDir: fx.connDir, home: fx.home, call: async (c) => calls.push(c) })
-      assert.equal(res.reason, 'notice_turn')
-      assert.equal(calls.length, 0)
+      const res = await streamTurnTrailIfChanged(state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async (c) => {
+          calls.push(c)
+          return { ok: true }
+        },
+      })
+      assert.equal(res.streamed, true)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].arguments.phase, 'trail')
+      assert.equal(calls[0].arguments.session_id, SESS_ID)
+      assert.equal('message' in calls[0].arguments, false, 'steps, never words in the room')
+      assert.deepEqual(
+        calls[0].arguments.trail_events.map((e) => [e.name, e.args]),
+        [
+          ['read', '/tmp/a.md'],
+          ['read', '/repo/src/index.ts'],
+        ],
+      )
     } finally {
       fx.cleanup()
     }
@@ -229,7 +256,7 @@ describe('a turn woken only by notices', () => {
             return { ok: true }
           },
         })
-        return calls.filter((c) => c.name === 'post_session_message')
+        return calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail')
       }
       fs.appendFileSync(
         fx.transcriptPath,
@@ -326,7 +353,8 @@ describe('a notice that arrives while a command is being worked', () => {
 
       const answer = prePost(fx, { message: 'Done with your request.', complete_turn: true })
       assert.equal(answer.system_notice_ids, undefined, 'the command answer is never stamped')
-      assert.ok(answer.work_trail, 'the command answer keeps its trail')
+      assert.equal(answer.work_trail, undefined, 'raw work_trail is omitted')
+      assert.equal(answer.trail_events, undefined, 'the command answer carries no Activity: steps go as live updates')
 
       // A host whose cached schema predates system_notice_ids sent the array as a string.
       const reply = prePost(fx, { message: 'Heads up: a finding on your work.', system_notice_ids: `["${NOTICE_A}"]` })
@@ -364,10 +392,11 @@ describe('a notice that arrives while a command is being worked', () => {
           return { ok: true }
         },
       })
-      const post = calls.find((c) => c.name === 'post_session_message')
+      const post = calls.find((c) => c.name === 'post_session_message' && c.arguments.phase !== 'trail')
       assert.ok(post, 'the command still gets its answer')
       assert.equal(post.arguments.complete_turn, true)
       assert.equal(post.arguments.system_notice_ids, undefined)
+      assert.equal(post.arguments.trail_events, undefined, 'the answer carries no Activity')
     } finally {
       fx.cleanup()
     }
@@ -423,6 +452,7 @@ function mixedEntry(needsId, recordId) {
   return entry
 }
 
+/** What Stop says in the room. Its live Activity update (phase trail) carries steps, not speech. */
 async function stopCalls(fx, hookInput = {}) {
   const calls = []
   await handleMirrorTurn('stop', JSON.stringify({ conversationId: CONV_ID, transcriptPath: fx.transcriptPath, ...hookInput }), {
@@ -434,7 +464,7 @@ async function stopCalls(fx, hookInput = {}) {
       return { ok: true }
     },
   })
-  return calls.filter((c) => c.name === 'post_session_message')
+  return calls.filter((c) => c.name === 'post_session_message' && c.arguments?.phase !== 'trail')
 }
 
 function lastWords(fx, content) {
@@ -516,16 +546,35 @@ describe('DevSpec labels each notice, and only one that needs a person is answer
     }
   })
 
-  it('ends a turn woken only by for-the-record notices with nothing in the room, and no trail during it', async () => {
+  it('ends a turn woken only by for-the-record notices with nothing said in the room, its steps going to Activity', async () => {
     const fx = fixture()
     try {
       recordTurnWake(CONN_ID, labelled('for_the_record', NOTICE_A, NOTICE_B), fx.connDir)
       assert.deepEqual(currentTurnNoticeIds(CONN_ID, { dir: fx.connDir }), [NOTICE_A, NOTICE_B])
+      fs.appendFileSync(
+        fx.transcriptPath,
+        `${JSON.stringify({
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(Date.now() + 1000).toISOString(),
+          thinking: 'Linking the commit silently.',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'git log -1' } }],
+        })}\n`,
+      )
       const state = JSON.parse(fs.readFileSync(path.join(fx.connDir, `${CONN_ID}.json`), 'utf8'))
       const trailCalls = []
-      const trail = await streamTurnTrailIfChanged(state, { connectionsDir: fx.connDir, home: fx.home, call: async (c) => trailCalls.push(c) })
-      assert.equal(trail.reason, 'notice_turn')
-      assert.equal(trailCalls.length, 0)
+      const trail = await streamTurnTrailIfChanged(state, {
+        connectionsDir: fx.connDir,
+        home: fx.home,
+        call: async (c) => {
+          trailCalls.push(c)
+          return { ok: true }
+        },
+      })
+      assert.equal(trail.streamed, true)
+      assert.equal(trailCalls.length, 1)
+      assert.equal(trailCalls[0].arguments.phase, 'trail')
+      assert.equal('message' in trailCalls[0].arguments, false)
 
       lastWords(fx, 'Linked the commit to the task.')
       assert.deepEqual(await stopCalls(fx), [], 'no reply, no answer')

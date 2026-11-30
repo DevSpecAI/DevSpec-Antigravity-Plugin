@@ -5,7 +5,8 @@
  * Routes PostToolUse events by `tool_name` in-process:
  * 1. `mcp_devspec_post_session_message` → marks explicit reply (`explicitReplyMarkerPath`);
  *    any other DevSpec tool whose result carries DevSpec's `tell_person` mark → notes it
- *    on the turn (`recordTellPerson`), so a routine turn still tells the person.
+ *    on the turn (`recordTellPerson`), so a routine turn still tells the person; every
+ *    other tool call sends the turn's new Activity steps (`streamTurnTrailIfChanged`).
  * 2. `invoke_subagent`, `run_command`, `schedule` → records background work launches
  *    against both the open turn (`recordBackgroundLaunch` in `mirror-turn.mjs`) and
  *    the request chain (`<connectionId>.requests.jsonl` via `requests.mjs`).
@@ -13,6 +14,7 @@
  *    when unpresented room messages arrived during tool execution.
  */
 
+import { noteDevspecWrite } from './activity-details.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,6 +27,8 @@ import { resolveOwnConnectionId } from './launch-guard.mjs'
 import {
   currentTurnStampNoticeIds,
   explicitReplyMarkerPath,
+  extractThrownTrailRefusal,
+  findLatestToolCallStepMs,
   inferTurnContextFromTranscript,
   isNoticeReplyToolCall,
   isRemotePlumbingToolCall,
@@ -33,11 +37,17 @@ import {
   parseTranscriptPath,
   readOwnedLines,
   readTurnMarker,
+  reconcileCompletedOwnedWork,
   recordBackgroundLaunch,
+  recordCheckJobRemainingEntries,
+  recordCheckJobRuled,
+  recordNoticeReplyAccepted,
   recordOwnedEnd,
+  recordPauseActivity,
   recordTellPerson,
   resolveAntigravityToolResponse,
   resolveHookConversationId,
+  restoreHeldParentIfResumed,
   streamTurnTrailIfChanged,
   syncStateTranscriptPath,
   writeTurnMarker,
@@ -52,7 +62,12 @@ import {
   setCurrentRequest,
   UNSTATED,
 } from './requests.mjs'
-import { resultCarriesTellPerson } from './notice-reply.mjs'
+import {
+  isCheckJobRulingSettled,
+  isNoticeReplyAccepted,
+  normalizeNoticeIds,
+  resultCarriesTellPerson,
+} from './notice-reply.mjs'
 import { postToolNotice } from './room-unread.mjs'
 import { isEntryPoint } from './entry-point.mjs'
 
@@ -120,9 +135,8 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
   }
 
   // 1. Explicit reply marker when the agent calls post_session_message (non-trail),
-  //    or refresh/re-assert .turn on non-plumbing work tools and stream live mid-turn
-  //    progress trail (`phase: 'trail'`) when attached to a session or running a
-  //    sessionless remote automation turn.
+  //    or refresh/re-assert .turn on non-plumbing work tools and stream the turn's new
+  //    Activity steps (`phase: 'trail'`) while attached to a room.
   const now = Date.now()
   // A reply to DevSpec notices is not the turn's reply (notice-reply.mjs): marking it
   // as one would stop a command being worked from getting its own answer at Stop.
@@ -134,13 +148,77 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
   // A DevSpec write that changed someone else's record says so on its result
   // (`tell_person`, item a868f41f). Noted on the turn, so Stop's silence for a routine
   // turn gives way and PreToolUse leaves the model's own post to the person unstamped.
+  // Always unwrap DevSpec calls even when the caller is a helper subagent running
+  // in its own unbonded conversation that explicitly names the parent's connection_id
+  // (decision a2d9f38f).
+  const unwrappedDevspec = unwrapDevspecToolCall(toolName, toolInput)
+  const devspecVerb = unwrappedDevspec.verb
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const explicitTargetConnId =
+    typeof unwrappedDevspec.args?.connection_id === 'string' && UUID_RE.test(unwrappedDevspec.args.connection_id)
+      ? unwrappedDevspec.args.connection_id
+      : typeof toolInput?.connection_id === 'string' && UUID_RE.test(toolInput.connection_id)
+        ? toolInput.connection_id
+        : null
+  const devspecTargetConnId = connectionId || explicitTargetConnId
+  // A DevSpec write settles a notice taken in the middle of other work, for the
+  // status line's activity label (item 1123277f).
+  if (devspecTargetConnId && devspecVerb) noteDevspecWrite(devspecTargetConnId, devspecVerb, connectionsDir, now)
+  const effectiveTranscriptPathForCheck = parseTranscriptPath(raw) || state?.transcript_path || null
+  if (connectionId && devspecVerb === 'post_session_message' && noticeReply) {
+    try {
+      const replyResponse =
+        toolResponse ??
+        resolveAntigravityToolResponse(payload, {
+          transcriptPath: effectiveTranscriptPathForCheck,
+          conversationId: conversationId || state?.local_id || null,
+        })
+      if (isNoticeReplyAccepted(replyResponse)) {
+        const rawIds =
+          unwrappedDevspec.args?.system_notice_ids ?? toolInput?.system_notice_ids ?? null
+        const normalized = normalizeNoticeIds(rawIds)
+        recordNoticeReplyAccepted(connectionId, connectionsDir, now, {
+          noticeIds: Array.isArray(normalized) ? normalized : null,
+        })
+      } else {
+        recordPauseActivity(connectionId, connectionsDir, now)
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
+  if (devspecTargetConnId && devspecVerb && (devspecVerb === 'record_check_rulings' || devspecVerb === 'release_check_job')) {
+    try {
+      const checkResponse =
+        toolResponse ??
+        resolveAntigravityToolResponse(payload, {
+          transcriptPath: effectiveTranscriptPathForCheck,
+          conversationId: conversationId || state?.local_id || null,
+        })
+      if (isCheckJobRulingSettled(devspecVerb, checkResponse)) {
+        const jobId =
+          unwrappedDevspec.args?.check_job_id ||
+          unwrappedDevspec.args?.job_id ||
+          toolInput?.check_job_id ||
+          toolInput?.job_id ||
+          null
+        recordCheckJobRuled(devspecTargetConnId, connectionsDir, { jobId, now })
+      } else if (devspecVerb === 'record_check_rulings') {
+        recordCheckJobRemainingEntries(devspecTargetConnId, connectionsDir, { now })
+      } else {
+        recordPauseActivity(devspecTargetConnId, connectionsDir, now)
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
   if (
-    connectionId &&
-    unwrapDevspecToolCall(toolName, toolInput).verb &&
+    devspecTargetConnId &&
+    devspecVerb &&
     resultCarriesTellPerson(toolResponse)
   ) {
     try {
-      recordTellPerson(connectionId, connectionsDir)
+      recordTellPerson(devspecTargetConnId, connectionsDir, now)
     } catch {
       /* non-fatal */
     }
@@ -151,9 +229,22 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
       fs.writeFileSync(p, JSON.stringify({ at: now }), { mode: 0o600 })
       const existingMarker = readTurnMarker(connectionId, connectionsDir)
       if (existingMarker) {
+        const replyAccepted =
+          existingMarker.tellPerson &&
+          isNoticeReplyAccepted(
+            toolResponse ??
+              resolveAntigravityToolResponse(payload, {
+                transcriptPath: effectiveTranscriptPathForCheck,
+                conversationId: conversationId || state?.local_id || null,
+              }),
+          )
         writeTurnMarker(
           connectionId,
-          { lastReplyAt: now, preserveExplicitReply: true },
+          {
+            lastReplyAt: now,
+            ...(replyAccepted ? { personToldAt: now } : {}),
+            preserveExplicitReply: true,
+          },
           connectionsDir,
         )
       }
@@ -162,8 +253,16 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
     }
   } else if (connectionId && !isRemotePlumbingToolCall(toolName, toolInput)) {
     try {
-      const existingMarker = readTurnMarker(connectionId, connectionsDir)
-      const effectiveTranscriptPath = parseTranscriptPath(raw) || state?.transcript_path || null
+      let existingMarker = readTurnMarker(connectionId, connectionsDir)
+      const effectiveTranscriptPath = effectiveTranscriptPathForCheck
+      if (existingMarker?.heldParent && !existingMarker?.otherWake) {
+        // Keep pause activity in the exclusion window while heldParent is parked.
+        // Never infer from an arbitrary tool call in PostToolUse that the agent has
+        // switched from check/notice follow-up back to the parked parent task: the
+        // agent restores parent context cleanly via PreInvocation (when the parent's
+        // completion step arrives) or `devspec-serve-request.mjs resume` (ce71a72b).
+        recordPauseActivity(connectionId, connectionsDir, now)
+      }
       const inferred = existingMarker
         ? null
         : inferTurnContextFromTranscript(effectiveTranscriptPath)
@@ -191,6 +290,10 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
           {
             ...(existingMarker ? {} : inferred || { remoteTurn: Boolean(state?.session_id) }),
             lastToolAt: now,
+            activitySeq:
+              (typeof existingMarker?.activitySeq === 'number' && Number.isFinite(existingMarker.activitySeq)
+                ? existingMarker.activitySeq
+                : 0) + 1,
             preserveExplicitReply: true,
           },
           connectionsDir,
@@ -200,15 +303,27 @@ export async function runPostToolDispatch(raw = '', { env = process.env, home = 
       /* ignore */
     }
     if (state) {
+      // The turn's new steps go to Activity as they happen, whatever the agent has posted
+      // to the room so far; a step that cannot be delivered is logged there (item 69b72464).
       try {
         await streamTurnTrailIfChanged(state, {
           connectionsDir,
           home,
           now,
+          transcriptPath: effectiveTranscriptPathForCheck,
           ...(call ? { call } : {}),
         })
-      } catch {
-        /* non-fatal */
+      } catch (err) {
+        const refusal = extractThrownTrailRefusal(err, [
+          state.auth_token,
+          state.connection_capability,
+        ])
+        process.stderr.write(
+          `[devspec-trail] ${JSON.stringify({
+            reason: 'stream_error',
+            refusal,
+          })}\n`,
+        )
       }
     }
   }
