@@ -52,4 +52,4 @@ When a check finds that a task you wrote duplicates another, resolve it then and
 
 ## Dependency updates
 
-For any dependency update, follow `core.handle-dependency-updates` and the `dependency_contract` section of `devspec://product/implementation-contract`, and act on what `record_dependency_review` and the inventory tools return.
+For any dependency update, follow `core.handle-dependency-updates` and the `dependency_contract` section of `devspec://product/implementation-contract`; use `get_pull_request` or `get_dependency_lifecycle` narrowed with `package_name` for a specific update (reserving unfiltered `get_dependency_lifecycle` for project-wide dependency status questions), and act on what `record_dependency_review` and the inventory tools return.
