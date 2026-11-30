@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.20
+
+- **Final-check fix loops now stop cleanly instead of grinding forever.** Antigravity's rules, remote-control skill, and Review tool shapes now align with DevSpec's five-finding-round fix budget, early evidence-backed escalation (`escalate_hold`), stopping fix pushes once a hold pauses for your decision, and human reaffirmation (`reaffirm`) in Review.
+- Update the plugin and start a new `agy` session to pick this up.
+
 ## 0.29.19
 
 - **The status line says what your agent is doing for DevSpec.** Next to the agent, project and room, it now names the work under way, in the same words DevSpec uses: "Ruling on conflict check", "Ruling on duplicate check", "Fixing broken PR #74", "Handling check finding", "Running “Nightly sweep”", "Answering a room message", "Answering a terminal prompt", or "Implementing “…”" with the title of the task it claimed. It stays up between tool calls and works without a room too.
